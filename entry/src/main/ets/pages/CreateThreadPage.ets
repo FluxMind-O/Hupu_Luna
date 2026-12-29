@@ -125,15 +125,15 @@ export struct CreateThreadPage {
   }
 
   /** 读取本地文件字节 */
-  private readFile(uri: string): Uint8Array {
-    const file: fileIo.File = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+  private async readFile(uri: string): Promise<Uint8Array> {
+    const file: fileIo.File = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
     try {
-      const size: number = fileIo.statSync(file.fd).size;
+      const size: number = (await fileIo.stat(file.fd)).size;
       const buf: ArrayBuffer = new ArrayBuffer(size);
-      fileIo.readSync(file.fd, buf);
+      await fileIo.read(file.fd, buf);
       return new Uint8Array(buf);
     } finally {
-      fileIo.closeSync(file);
+      await fileIo.close(file);
     }
   }
 
@@ -170,7 +170,7 @@ export struct CreateThreadPage {
     for (const uri of uris) {
       try {
         const ext: string = this.extOf(uri);
-        const data: Uint8Array = this.readFile(uri);
+        const data: Uint8Array = await this.readFile(uri);
         const url: string = await OssUpload.uploadImage(data, ext, this.mimeOf(ext));
         added.push(url);
         ok++;
