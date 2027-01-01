@@ -10,6 +10,8 @@ import { ImageViewerPage } from './ImageViewerPage';
 import { SettingsPage } from './SettingsPage';
 import { MatchScorePage } from './MatchScorePage';
 import { MatchListPage } from './MatchListPage';
+import { LolSchedulePage } from './LolSchedulePage';
+import { LolMatchScorePage } from './LolMatchScorePage';
 import { MatchReportPage } from './MatchReportPage';
 import { PlayerScoreDetailPage } from './PlayerScoreDetailPage';
 import { PlayerProfilePage } from './PlayerProfilePage';
@@ -17,6 +19,7 @@ import { CookieLoginPage } from './CookieLoginPage';
 import { UserSpacePage } from './UserSpacePage';
 import { CreateThreadPage } from './CreateThreadPage';
 import { LiveWebPage } from './LiveWebPage';
+import { FqzbDemoPage } from './FqzbDemoPage';
 import { RouteName } from '../common/Theme';
 import { hapticTap } from '../common/Haptics';
 import { SessionManager, HupuUserInfo } from '../network/SessionManager';
@@ -100,6 +103,10 @@ struct Index {
       MatchScorePage({ param: this.pageStack.getParamByName(RouteName.MATCH_SCORE)[0] as string })
     } else if (name === RouteName.MATCH_LIST) {
       MatchListPage({ param: this.pageStack.getParamByName(RouteName.MATCH_LIST)[0] as string })
+    } else if (name === RouteName.LOL_SCHEDULE) {
+      LolSchedulePage({ param: this.pageStack.getParamByName(RouteName.LOL_SCHEDULE)[0] as string })
+    } else if (name === RouteName.LOL_MATCH_SCORE) {
+      LolMatchScorePage({ param: this.pageStack.getParamByName(RouteName.LOL_MATCH_SCORE)[0] as string })
     } else if (name === RouteName.MATCH_REPORT) {
       MatchReportPage({ param: this.pageStack.getParamByName(RouteName.MATCH_REPORT)[0] as string })
     } else if (name === RouteName.PLAYER_SCORE) {
@@ -114,6 +121,8 @@ struct Index {
       CreateThreadPage({ param: this.createThreadParam() })
     } else if (name === RouteName.LIVE_WEB) {
       LiveWebPage({ param: this.pageStack.getParamByName(RouteName.LIVE_WEB)[0] as string })
+    } else if (name === RouteName.FQZB_DEMO) {
+      FqzbDemoPage()
     } else {
       Column({ space: 8 }) {
         Text(name)

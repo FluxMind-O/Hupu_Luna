@@ -2,8 +2,8 @@ import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 
 const STORE_NAME: string = 'hupluna_settings';
-const KEY_CHANNELS: string = 'channel_ids';
-const KEY_LAST_CHANNEL: string = 'last_channel_id';
+const KEY_CHANNELS: string = 'channel_ids_v3';
+const KEY_LAST_CHANNEL: string = 'last_channel_id_v3';
 
 /** 频道选择持久化（Preferences） */
 export class ChannelStore {
@@ -40,6 +40,16 @@ export class ChannelStore {
    * 记录末次停留栏目（供下次启动恢复）。
    * 同步落盘（putSync/flush）：页面切栏目多发生在退出前，异步写入可能来不及。
    */
+  /** 同步读取末次停留频道 id（首帧恢复用） */
+  static loadLast(context: common.Context): string {
+    try {
+      const pref: preferences.Preferences = preferences.getPreferencesSync(context, { name: STORE_NAME });
+      return pref.getSync(KEY_LAST_CHANNEL, '') as string;
+    } catch (e) {
+      return '';
+    }
+  }
+
   static saveLast(context: common.Context, id: string): void {
     if (id.length === 0) {
       return;

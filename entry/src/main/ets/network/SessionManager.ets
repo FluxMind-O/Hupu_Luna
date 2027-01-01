@@ -17,10 +17,22 @@ export class HupuUserInfo {
   spaceurl: string = '';
 }
 
+export enum SessionVerifyStatus {
+  VALID,
+  INVALID,
+  UNKNOWN
+}
+
+export class SessionVerifyResult {
+  status: SessionVerifyStatus = SessionVerifyStatus.UNKNOWN;
+  user: HupuUserInfo | null = null;
+}
+
 interface UserRespDto {
   data?: UserInnerDto;
   code?: number;
   msg?: string;
+  internalCode?: string;
 }
 
 interface UserInnerDto {
@@ -82,32 +94,53 @@ export class SessionManager {
 
   /** 保存 Cookie 并立即验证；返回验证后的用户信息（null = 验证失败） */
   static async saveAndVerify(context: common.Context, cookieString: string): Promise<HupuUserInfo | null> {
+    const result: SessionVerifyResult = await SessionManager.saveAndVerifyDetailed(context, cookieString);
+    return result.user;
+  }
+
+  static async saveAndVerifyDetailed(context: common.Context, cookieString: string): Promise<SessionVerifyResult> {
     const trimmed: string = cookieString.trim();
     if (trimmed.length < 20 || trimmed.indexOf('ua=') < 0) {
-      return null;
+      return SessionManager.makeResult(SessionVerifyStatus.INVALID, null);
+    }
+    const previousCookie: string = SessionManager.cookie;
+    const previousLoaded: boolean = SessionManager.loaded;
+    let previousUser: string = '';
+    try {
+      previousUser = AppStorage.get<string>(SessionManager.KEY_USER) ?? '';
+    } catch (e) {
     }
     SessionManager.cookie = trimmed;
     SessionManager.loaded = true;
-    try {
-      const opt: preferences.Options = { name: STORE_NAME };
-      const pref: preferences.Preferences = await preferences.getPreferences(context, opt);
-      await pref.put(KEY_COOKIE, trimmed);
-      await pref.flush();
-    } catch (e) {
-      hilog.error(DOMAIN, TAG, 'save cookie failed');
+    const result: SessionVerifyResult = await SessionManager.verifyDetailed();
+    if (result.status === SessionVerifyStatus.VALID && result.user !== null) {
+      try {
+        const opt: preferences.Options = { name: STORE_NAME };
+        const pref: preferences.Preferences = await preferences.getPreferences(context, opt);
+        await pref.put(KEY_COOKIE, trimmed);
+        await pref.flush();
+      } catch (e) {
+        hilog.error(DOMAIN, TAG, 'save cookie failed');
+      }
+      return result;
     }
-    const user: HupuUserInfo | null = await SessionManager.verify();
-    if (user !== null) {
-      SessionManager.syncState();
-    }
-    return user;
+    SessionManager.cookie = previousCookie;
+    SessionManager.loaded = previousLoaded;
+    SessionManager.syncState();
+    AppStorage.setOrCreate<string>(SessionManager.KEY_USER, previousUser);
+    return result;
   }
 
   /** 实测登录态：调 /api/v2/user（Cookie 自动附带） */
   static async verify(): Promise<HupuUserInfo | null> {
+    const result: SessionVerifyResult = await SessionManager.verifyDetailed();
+    return result.user;
+  }
+
+  static async verifyDetailed(): Promise<SessionVerifyResult> {
     if (!SessionManager.hasCookie()) {
-      SessionManager.syncState();
-      return null;
+      SessionManager.syncState(null, true);
+      return SessionManager.makeResult(SessionVerifyStatus.INVALID, null);
     }
     try {
       const resp = await HttpManager.getJsonAuth<UserRespDto>('https://m.hupu.com/api/v2/user', SessionManager.cookie);
@@ -118,13 +151,28 @@ export class SessionManager {
         u.username = resp.data.username ?? '';
         u.header = resp.data.header ?? '';
         u.spaceurl = resp.data.spaceurl ?? '';
-        SessionManager.syncState();
-        return u;
+        SessionManager.syncState(u, true);
+        return SessionManager.makeResult(SessionVerifyStatus.VALID, u);
+      }
+      if (resp.code === 200 || resp.code === 401 || resp.code === 401000 || resp.internalCode === 'PC022003') {
+        SessionManager.syncState(null, true);
+        return SessionManager.makeResult(SessionVerifyStatus.INVALID, null);
       }
     } catch (e) {
+      const err = e as Error;
+      if (err.message.indexOf('HTTP 401') >= 0) {
+        SessionManager.syncState(null, true);
+        return SessionManager.makeResult(SessionVerifyStatus.INVALID, null);
+      }
     }
-    SessionManager.syncState();
-    return null;
+    return SessionManager.makeResult(SessionVerifyStatus.UNKNOWN, null);
+  }
+
+  private static makeResult(status: SessionVerifyStatus, user: HupuUserInfo | null): SessionVerifyResult {
+    const result: SessionVerifyResult = new SessionVerifyResult();
+    result.status = status;
+    result.user = user;
+    return result;
   }
 
   /** id 归一：数字/字符串/空 → 非空字符串 */
@@ -146,7 +194,7 @@ export class SessionManager {
       await pref.flush();
     } catch (e) {
     }
-    SessionManager.syncState();
+    SessionManager.syncState(null, true);
   }
 
   /** 退出登录（设置页） */
@@ -177,8 +225,11 @@ export class SessionManager {
   }
 
   /** 同步到 AppStorage 供 UI 响应式刷新 */
-  private static syncState(): void {
+  private static syncState(user: HupuUserInfo | null = null, updateUser: boolean = false): void {
     AppStorage.setOrCreate<number>(SessionManager.KEY_STATE, SessionManager.hasCookie() ? 1 : 0);
+    if (updateUser) {
+      AppStorage.setOrCreate<string>(SessionManager.KEY_USER, user === null ? '' : JSON.stringify(user));
+    }
   }
 }
 

@@ -16,22 +16,34 @@ export struct SearchPage {
   @State hasMore: boolean = false;
   private pageIndex: number = 0;
   private loadingMore: boolean = false;
+  private searchSeq: number = 0;
+  private activeKeyword: string = '';
 
   private async doSearch(): Promise<void> {
     const kw: string = this.keyword.trim();
     if (kw.length === 0) {
       return;
     }
+    const seq: number = ++this.searchSeq;
+    this.activeKeyword = kw;
+    this.loadingMore = false;
+    this.pageIndex = 0;
+    this.hasMore = false;
     this.searched = true;
     this.state = LoadState.Loading;
     try {
       const res = await HupuApi.search(kw, 1);
+      if (seq !== this.searchSeq) {
+        return;
+      }
       this.items = res.items;
       this.pageIndex = 1;
       this.hasMore = res.hasMore;
       this.state = this.items.length > 0 ? LoadState.Ready : LoadState.Empty;
     } catch (e) {
-      this.state = LoadState.Error;
+      if (seq === this.searchSeq) {
+        this.state = LoadState.Error;
+      }
     }
   }
 
@@ -39,19 +51,27 @@ export struct SearchPage {
     if (this.loadingMore || !this.hasMore || this.state !== LoadState.Ready) {
       return;
     }
-    const kw: string = this.keyword.trim();
+    const kw: string = this.activeKeyword;
     if (kw.length === 0) {
       return;
     }
+    const seq: number = this.searchSeq;
+    const nextPage: number = this.pageIndex + 1;
     this.loadingMore = true;
     try {
-      const res = await HupuApi.search(kw, this.pageIndex + 1);
+      const res = await HupuApi.search(kw, nextPage);
+      if (seq !== this.searchSeq) {
+        return;
+      }
       this.items = this.items.concat(res.items);
-      this.pageIndex = this.pageIndex + 1;
+      this.pageIndex = nextPage;
       this.hasMore = res.hasMore;
     } catch (e) {
+    } finally {
+      if (seq === this.searchSeq) {
+        this.loadingMore = false;
+      }
     }
-    this.loadingMore = false;
   }
 
   build() {

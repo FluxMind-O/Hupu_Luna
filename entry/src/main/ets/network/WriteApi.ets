@@ -76,15 +76,31 @@ export class WriteApi {
     return WriteApi.execute('https://bbs.hupu.com/api/v2/light', body, true);
   }
 
-  /** 发表回复（鉴权层已实测通过；pid 非空 = 楼中楼） */
-  static async createReply(tid: string, fid: string, content: string, pid: string): Promise<number> {
+  /**
+   * 发表回复（对齐官方 PC reply-compact-editor 提交契约）。
+   * - content：调用方组装好的 HTML（段落 + <img> 图片 + 官方 [代号] 表情文本）
+   * - pid 非空 = 楼中楼回复该楼层，官方同时携带 `data:{atc_content: content}` 结构
+   * - videoUrl 非空 = 回复附带视频（服务端返回楼层 video/videoCover 字段，PC/App 原生播放器展示）
+   */
+  static async createReply(tid: string, fid: string, content: string, pid: string,
+    videoUrl: string = '', videoCover: string = ''): Promise<number> {
+    const escContent: string = WriteApi.escapeJson(content);
     const fields: string[] = [
-      `"tid":"${tid}"`,
-      `"fid":"${fid}"`,
-      `"content":"${WriteApi.escapeJson(content)}"`
+      `"tid":"${WriteApi.escapeJson(tid)}"`,
+      `"fid":"${WriteApi.escapeJson(fid)}"`,
+      `"content":"${escContent}"`,
+      '"shumeiId":""',
+      '"deviceid":""'
     ];
     if (pid.length > 0) {
-      fields.push(`"pid":"${pid}"`);
+      fields.push(`"pid":"${WriteApi.escapeJson(pid)}"`);
+      fields.push(`"data":{"atc_content":"${escContent}"}`);
+    }
+    if (videoUrl.length > 0) {
+      fields.push(`"videoUrl":"${WriteApi.escapeJson(videoUrl)}"`);
+      fields.push(`"videoCover":"${WriteApi.escapeJson(videoCover)}"`);
+      fields.push('"videoSource":"local"');
+      fields.push(`"videoPreview":"${WriteApi.escapeJson(videoUrl)}"`);
     }
     const body = `{${fields.join(',')}}`;
     return WriteApi.execute('https://bbs.hupu.com/pcmapi/pc/bbs/v1/createReply', body, true);

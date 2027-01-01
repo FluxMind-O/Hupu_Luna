@@ -18,6 +18,7 @@ import {
   TopicInfo
 } from '../model/Models';
 import { htmlToText, extractImages, formatTime } from '../common/Utils';
+import { parseReplyRich } from '../common/HupuEmoji';
 
 const BASE: string = 'https://m.hupu.com';
 const PC_BASE: string = 'https://bbs.hupu.com';
@@ -139,6 +140,8 @@ interface ThreadDetailDto {
   hits?: string;
   replies?: string;
   lights?: string;
+  /** 分享数 */
+  share?: string;
   f_info?: ThreadFInfoDto;
   user?: ThreadUserDto;
 }
@@ -160,15 +163,28 @@ interface PcAuthorDto {
   header?: string;
 }
 
+/** PC 回复的父引用对象（quote）：该回复回复了哪条父回复 */
+interface PcQuoteDto {
+  pid?: string;
+  content?: string;
+  author?: PcAuthorDto;
+  puname?: string;
+  username?: string;
+}
+
 interface PcReplyDto {
   pid?: string;
   content?: string;
+  video?: string;
+  videoCover?: string;
   count?: number;
+  allLightCount?: number;
   replyNum?: number;
   createdAtFormat?: string;
   location?: string;
   isStarter?: boolean;
   author?: PcAuthorDto;
+  quote?: PcQuoteDto | null;
 }
 
 interface PcRepliesDto {
@@ -181,7 +197,32 @@ interface PcRepliesDto {
 
 interface PcDetailDto {
   replies?: PcRepliesDto;
+  lights?: PcReplyDto[];
   thread?: PcThreadDto;
+}
+
+/** 主评论首屏种子数据（一次 PC 页面加载同时拿到 50 条最亮混排 + 最早首页 + 总页数） */
+export class PcMainSeed {
+  lights: ReplyItem[] = [];
+  earlyItems: ReplyItem[] = [];
+  totalPages: number = 1;
+  totalCount: number = 0;
+  threadPuid: string = '';
+}
+
+/** PC 普通楼层按页结果（每页 20 条，按时间正序：第 1 页最早、最后 1 页最新） */
+export class PcReplyPageResult {
+  items: ReplyItem[] = [];
+  current: number = 1;
+  total: number = 1;
+  count: number = 0;
+}
+
+/** 多层级子回复分页结果（post 为当前层父回复原文，items 为它的直接回复列表） */
+export class ReplyChildrenResult {
+  post: ReplyItem | null = null;
+  items: ReplyItem[] = [];
+  hasMore: boolean = false;
 }
 
 /* PC 站详情页正文结构（L0 兜底数据源） */
@@ -405,27 +446,62 @@ interface TagThreadsRespDto {
 /* 楼中楼（bbs-reply-detail API） */
 
 interface SubReplyUserDto {
-  puid?: number;
+  puid?: number | string;
   username?: string;
   header?: string | null;
   createDt?: string;
 }
 
-interface SubReplyDto {
-  pid?: number;
+interface SubQuoteDto {
+  pid?: number | string;
   content?: string;
+  username?: string;
+  puname?: string;
+  user?: SubReplyUserDto;
+}
+
+interface SubReplyDto {
+  pid?: number | string;
+  content?: string;
+  video?: string;
+  videoUrl?: string;
+  videoCover?: string;
   lights?: number;
-  replies?: number;
+  allLightCount?: number;
+  replies?: number | string;
   lz?: boolean;
+  location?: string;
+  quote?: SubQuoteDto | null;
+  user?: SubReplyUserDto;
+}
+
+interface SubReplyPostDto {
+  pid?: number | string | null;
+  content?: string;
+  dealContent?: string;
+  lights?: number;
+  allLightCount?: number;
+  replies?: number | string;
+  lz?: boolean;
+  location?: string;
+  quote?: SubQuoteDto | null;
   user?: SubReplyUserDto;
 }
 
 interface ReplyDetailDataDto {
+  post?: SubReplyPostDto | null;
   replies?: SubReplyDto[];
+  nextPage?: number;
+  current?: number;
 }
 
 interface ReplyDetailRespDto {
   data?: ReplyDetailDataDto;
+}
+
+class PcHtmlCacheEntry {
+  html: string = '';
+  ts: number = 0;
 }
 
 /* ---------------- API ---------------- */
@@ -488,22 +564,95 @@ export class HupuApi {
     return HupuApi.getThreadDetailFromApi(tid);
   }
 
+  private static pcHtmlCache: Map<string, PcHtmlCacheEntry> = new Map<string, PcHtmlCacheEntry>();
+  private static pcQueueTail: Promise<void> = Promise.resolve();
+  private static lastPcHtmlFetchAt: number = 0;
+
   /**
-   * PC 站页面请求去重：详情与首页评论会并行请求同一 URL，
-   * 共享同一次网络往返（省掉一份 200KB+ 页面传输）；完成后即释放，不做结果缓存。
+   * PC 站 `.html` 页面请求统一入口：
+   * 1) 4 秒短缓存 + 在途去重（详情、最亮、最早首页共用同一次页面加载）；
+   * 2) 串行队列 + 最小 260ms 间隔，杜绝多段落并发抓 `.html` 触发阿里 WAF；
+   * 3) 命中 `aliyun_waf` 特征立即抛错降级，绝不把验证页当数据解析。
    */
-  private static async getPcPage(url: string): Promise<string> {
+  private static getPcPage(url: string): Promise<string> {
+    const now: number = Date.now();
+    const cached: PcHtmlCacheEntry | undefined = HupuApi.pcHtmlCache.get(url);
+    if (cached !== undefined && now - cached.ts < 4000) {
+      return Promise.resolve(cached.html);
+    }
     const inflight: Promise<string> | undefined = HupuApi.pcPageInflight.get(url);
     if (inflight !== undefined) {
       return inflight;
     }
-    const task: Promise<string> = HttpManager.get(url, DESKTOP_UA);
+    const task: Promise<string> = HupuApi.pcQueueTail.then((): Promise<string> => {
+      return HupuApi.fetchPcHtmlNow(url);
+    });
+    // 队列尾总是吞掉异常，保证后续排队任务不受前序失败影响
+    HupuApi.pcQueueTail = task.then((): void => {}).catch((): void => {});
     HupuApi.pcPageInflight.set(url, task);
-    try {
-      return await task;
-    } finally {
+    task.then(() => {
       HupuApi.pcPageInflight.delete(url);
+    }).catch(() => {
+      HupuApi.pcPageInflight.delete(url);
+    });
+    return task;
+  }
+
+  /** 内存 PC HTML 短缓存硬顶：最多保留 20 个 URL（4s TTL 只需要覆盖单次详情的并发请求），防字符串只进不出 */
+  private static trimPcHtmlCache(): void {
+    if (HupuApi.pcHtmlCache.size <= 20) {
+      return;
     }
+    const cutoff: number = Date.now() - 4000;
+    for (const k of HupuApi.pcHtmlCache.keys()) {
+      const item: PcHtmlCacheEntry | undefined = HupuApi.pcHtmlCache.get(k);
+      if (item === undefined || item.ts < cutoff) {
+        HupuApi.pcHtmlCache.delete(k);
+      }
+    }
+    while (HupuApi.pcHtmlCache.size > 16) {
+      let firstKey: string | null = null;
+      for (const k of HupuApi.pcHtmlCache.keys()) {
+        firstKey = k;
+        break;
+      }
+      if (firstKey === null) {
+        break;
+      }
+      HupuApi.pcHtmlCache.delete(firstKey);
+    }
+  }
+
+  /** 退后台释放内存短缓存（CacheManager 调用） */
+  static clearShortHtmlCache(): void {
+    HupuApi.pcHtmlCache.clear();
+  }
+
+  private static async fetchPcHtmlNow(url: string): Promise<string> {
+    // 双重检查缓存（排队等待期间可能已被前序任务写入）
+    const c: PcHtmlCacheEntry | undefined = HupuApi.pcHtmlCache.get(url);
+    if (c !== undefined && Date.now() - c.ts < 4000) {
+      return c.html;
+    }
+    const sinceLast: number = Date.now() - HupuApi.lastPcHtmlFetchAt;
+    if (sinceLast < 260) {
+      await new Promise<void>((resolve: () => void) => {
+        setTimeout(() => {
+          resolve();
+        }, 260 - sinceLast);
+      });
+    }
+    HupuApi.lastPcHtmlFetchAt = Date.now();
+    const html: string = await HttpManager.get(url, DESKTOP_UA);
+    if (html.indexOf('aliyun_waf') >= 0) {
+      throw new Error('页面请求受限，请稍后再试');
+    }
+    const entry: PcHtmlCacheEntry = new PcHtmlCacheEntry();
+    entry.html = html;
+    entry.ts = Date.now();
+    HupuApi.pcHtmlCache.set(url, entry);
+    HupuApi.trimPcHtmlCache();
+    return html;
   }
 
   /** 主链路：m 站 bbs-thread API */
@@ -527,7 +676,18 @@ export class HupuApi {
     detail.hits = HupuApi.toInt(d.hits);
     detail.replies = HupuApi.toInt(d.replies);
     detail.lights = HupuApi.toInt(d.lights);
+    detail.shareCount = HupuApi.toInt(d.share);
     return detail;
+  }
+
+  /**
+   * 帖子分享数（m 站详情接口的 share 字段）。
+   * PC 详情页不返回分享计数，详情页底栏单独轻量请求补齐；失败由调用方静默忽略。
+   */
+  static async getThreadShareCount(tid: string): Promise<number> {
+    const url: string = `${BASE}/api/v2/bbs-thread/${tid}`;
+    const resp = await HttpManager.getJson<ThreadRespDto>(url);
+    return HupuApi.toInt(resp.data?.t_detail?.share);
   }
 
   /** PC 站详情页 __NEXT_DATA__ 的 detail.thread（title/content/author/板块/计数 + 视频） */
@@ -743,7 +903,28 @@ export class HupuApi {
    *   <div class="post-auth"><a>{作者}</a></div>
    *   <div class="post-time">{时间}</div>
    */
-  static async getForumThreads(topicId: number, page: number): Promise<ThreadListPage> {
+  private static forumQueueTail: Promise<void> = Promise.resolve();
+  private static lastForumFetchAt: number = 0;
+
+  static getForumThreads(topicId: number, page: number): Promise<ThreadListPage> {
+    // 串行排队 + 最小 350ms 间隔：快速切换频道时避免并发打 PC 站触发阿里 WAF
+    const task: Promise<ThreadListPage> = HupuApi.forumQueueTail.then((): Promise<ThreadListPage> => {
+      return HupuApi.fetchForumThreadsNow(topicId, page);
+    });
+    HupuApi.forumQueueTail = task.then((): void => {}).catch((): void => {});
+    return task;
+  }
+
+  private static async fetchForumThreadsNow(topicId: number, page: number): Promise<ThreadListPage> {
+    const sinceLast: number = Date.now() - HupuApi.lastForumFetchAt;
+    if (sinceLast < 350) {
+      await new Promise<void>((resolve: () => void) => {
+        setTimeout(() => {
+          resolve();
+        }, 350 - sinceLast);
+      });
+    }
+    HupuApi.lastForumFetchAt = Date.now();
     const url: string = page <= 1 ? `${PC_BASE}/${topicId}` : `${PC_BASE}/${topicId}-${page}`;
     const html: string = await HttpManager.get(url, DESKTOP_UA);
     const result: ThreadListPage = new ThreadListPage();
@@ -1047,8 +1228,13 @@ export class HupuApi {
       item.puid = d.user?.puid !== undefined ? `${d.user.puid}` : '';
       item.userName = d.user?.username ?? '';
       item.userHeader = d.user?.header ?? '';
-      item.content = htmlToText(raw);
-      item.contentImages = extractImages(raw);
+      const rich = parseReplyRich(raw);
+      item.richSegs = rich.segs;
+      item.content = rich.plainText;
+      item.contentImages = rich.images;
+      const subV: string = d.video ?? d.videoUrl ?? '';
+      item.video = subV.length > 0 ? subV : rich.video;
+      item.videoCover = (d.videoCover && d.videoCover.length > 0) ? d.videoCover : rich.videoCover;
       item.light = d.lights ?? 0;
       item.createDt = d.user?.createDt ?? '';
       item.isLz = d.lz === true;
@@ -1151,13 +1337,187 @@ export class HupuApi {
     item.puid = d.author?.puid ?? '';
     item.userName = d.author?.puname ?? '';
     item.userHeader = d.author?.header ?? '';
-    item.content = htmlToText(raw);
-    item.contentImages = extractImages(raw);
-    item.light = d.count ?? 0;
+    const rich = parseReplyRich(raw);
+    item.richSegs = rich.segs;
+    item.content = rich.plainText;
+    item.contentImages = rich.images;
+    item.video = (d.video && d.video.length > 0) ? d.video : rich.video;
+    item.videoCover = (d.videoCover && d.videoCover.length > 0) ? d.videoCover : rich.videoCover;
+    item.light = d.allLightCount && d.allLightCount > 0 ? d.allLightCount : (d.count ?? 0);
     item.replyCount = d.replyNum ?? 0;
     item.createDt = d.createdAtFormat ?? '';
     item.location = d.location ?? '';
     item.isLz = d.isStarter === true;
+
+    const q: PcQuoteDto | null | undefined = d.quote;
+    if (q) {
+      const qName: string = q.author?.puname ?? q.puname ?? q.username ?? '';
+      const qRaw: string = q.content ?? '';
+      let qText: string = parseReplyRich(qRaw).plainText.replace(/\s+/g, ' ').trim();
+      if (qText.length === 0 && qRaw.indexOf('<img') >= 0) {
+        qText = '[图片]';
+      }
+      if (qName.length > 0 || qText.length > 0) {
+        item.quoteUserName = qName;
+        item.quoteContent = qText.length > 80 ? `${qText.substring(0, 80)}…` : qText;
+        item.quotePid = q.pid ?? '';
+      }
+    }
+    return item;
+  }
+
+  /** 解析 PC 详情页内嵌的主评论种子数据：50 条最亮混排（detail.lights）+ 最早首页楼层（detail.replies）+ 总页数 */
+  static async getPcMainSeed(tid: string): Promise<PcMainSeed> {
+    const url: string = `${PC_BASE}/${tid}.html`;
+    const html: string = await HupuApi.getPcPage(url);
+    const json: string = HupuApi.extractNextData(html);
+    const resp = JSON.parse(json) as PcNextRespDto;
+    const detail = resp.props?.pageProps?.detail;
+    const seed: PcMainSeed = new PcMainSeed();
+    if (!detail) {
+      throw new Error('评论数据为空');
+    }
+    const lightsDto: PcReplyDto[] = detail.lights ?? [];
+    const lights: ReplyItem[] = [];
+    for (const d of lightsDto) {
+      lights.push(HupuApi.mapPcReply(d));
+    }
+    lights.sort((a: ReplyItem, b: ReplyItem): number => b.light - a.light);
+    seed.lights = lights;
+
+    const r: PcRepliesDto | undefined = detail.replies;
+    const list: PcReplyDto[] = r?.list ?? [];
+    for (const d of list) {
+      seed.earlyItems.push(HupuApi.mapPcReply(d));
+    }
+    seed.totalPages = (r?.total ?? 1) > 0 ? (r?.total ?? 1) : 1;
+    seed.totalCount = r?.count ?? 0;
+    seed.threadPuid = detail.thread?.author?.puid ?? '';
+    return seed;
+  }
+
+  /**
+   * PC 普通楼层按页拉取（每页 20 条，服务端按时间正序：第 1 页最早、最后 total 页最新）。
+   * authorPuid 非空时使用官方 `/{tid}_{authorId}-{page}.html` 过滤仅该用户（楼主）的发言。
+   */
+  static async getPcFloorPage(tid: string, page: number, authorPuid: string = ''): Promise<PcReplyPageResult> {
+    const slug: string = authorPuid.length > 0 ? `${tid}_${authorPuid}` : tid;
+    const url: string = page <= 1 ? `${PC_BASE}/${slug}.html` : `${PC_BASE}/${slug}-${page}.html`;
+    const html: string = await HupuApi.getPcPage(url);
+    const json: string = HupuApi.extractNextData(html);
+    const resp = JSON.parse(json) as PcNextRespDto;
+    const r: PcRepliesDto | undefined = resp.props?.pageProps?.detail?.replies;
+    const out: PcReplyPageResult = new PcReplyPageResult();
+    out.current = r?.current ?? page;
+    out.total = (r?.total ?? 1) > 0 ? (r?.total ?? 1) : 1;
+    out.count = r?.count ?? 0;
+    const list: PcReplyDto[] = r?.list ?? [];
+    for (const d of list) {
+      out.items.push(HupuApi.mapPcReply(d));
+    }
+    return out;
+  }
+
+  /**
+   * 多层级二级弹窗的子回复分页接口（m 站 bbs-reply-detail，不受 PC WAF 影响）。
+   * 返回 `post`（当前层父回复本体）+ `replies`（父回复下的直接回复，每条自带 `replies` 孙回复数）+ `nextPage`。
+   * 分页游标 `maxpid` 为本页最后一条的 `pid`（首屏传空串）。
+   */
+  static async getReplyChildren(tid: string, pid: string, maxpid: string = ''): Promise<ReplyChildrenResult> {
+    const q: string = maxpid.length > 0 && maxpid !== '0' ? `?maxpid=${encodeURIComponent(maxpid)}` : '';
+    const url: string = `${BASE}/api/v2/bbs-reply-detail/${tid}-${pid}${q}`;
+    const resp = await HttpManager.getJson<ReplyDetailRespDto>(url);
+    const d: ReplyDetailDataDto | undefined = resp.data;
+    const out: ReplyChildrenResult = new ReplyChildrenResult();
+    if (!d) {
+      return out;
+    }
+    if (d.post) {
+      out.post = HupuApi.mapSubPostToReply(d.post, pid);
+    }
+    const list: SubReplyDto[] = d.replies ?? [];
+    const seen: Set<string> = new Set();
+    for (const s of list) {
+      const it: ReplyItem = HupuApi.mapSubItemToReply(s, pid);
+      if (it.pid.length > 0 && !seen.has(it.pid)) {
+        seen.add(it.pid);
+        out.items.push(it);
+      }
+    }
+    out.hasMore = d.nextPage === 1 && out.items.length > 0;
+    return out;
+  }
+
+  private static toIntAny(v: number | string | undefined): number {
+    if (v === undefined || v === null) {
+      return 0;
+    }
+    const n: number = Number(v);
+    return Number.isNaN(n) ? 0 : Math.floor(n);
+  }
+
+  private static mapSubQuote(q: SubQuoteDto | null | undefined, item: ReplyItem): void {
+    if (!q) {
+      return;
+    }
+    const qName: string = q.user?.username ?? q.username ?? q.puname ?? '';
+    const qRaw: string = q.content ?? '';
+    let qText: string = parseReplyRich(qRaw).plainText.replace(/\s+/g, ' ').trim();
+    if (qText.length === 0 && qRaw.indexOf('<img') >= 0) {
+      qText = '[图片]';
+    }
+    if (qName.length > 0 || qText.length > 0) {
+      item.quoteUserName = qName;
+      item.quoteContent = qText.length > 80 ? `${qText.substring(0, 80)}…` : qText;
+      item.quotePid = q.pid !== undefined ? `${q.pid}` : '';
+    }
+  }
+
+  private static mapSubItemToReply(d: SubReplyDto, parentPid: string): ReplyItem {
+    const item: ReplyItem = new ReplyItem();
+    const raw: string = d.content ?? '';
+    item.pid = d.pid !== undefined ? `${d.pid}` : '';
+    item.puid = d.user?.puid !== undefined ? `${d.user.puid}` : '';
+    item.userName = d.user?.username ?? '';
+    item.userHeader = d.user?.header ?? '';
+    const rich = parseReplyRich(raw);
+    item.richSegs = rich.segs;
+    item.content = rich.plainText;
+    item.contentImages = rich.images;
+    const subV: string = d.video ?? d.videoUrl ?? '';
+    item.video = subV.length > 0 ? subV : rich.video;
+    item.videoCover = (d.videoCover && d.videoCover.length > 0) ? d.videoCover : rich.videoCover;
+    item.light = (d.lights && d.lights > 0) ? d.lights : (d.allLightCount ?? 0);
+    item.replyCount = HupuApi.toIntAny(d.replies);
+    item.createDt = d.user?.createDt ?? '';
+    item.location = d.location ?? '';
+    item.isLz = d.lz === true;
+    HupuApi.mapSubQuote(d.quote, item);
+    return item;
+  }
+
+  private static mapSubPostToReply(p: SubReplyPostDto, fallbackPid: string): ReplyItem {
+    const item: ReplyItem = new ReplyItem();
+    const raw: string = (p.dealContent && p.dealContent.length > 0) ? p.dealContent : (p.content ?? '');
+    item.pid = p.pid !== undefined && p.pid !== null ? `${p.pid}` : fallbackPid;
+    if (item.pid === '0' || item.pid.length === 0) {
+      item.pid = fallbackPid;
+    }
+    item.puid = p.user?.puid !== undefined ? `${p.user.puid}` : '';
+    item.userName = p.user?.username ?? '';
+    item.userHeader = p.user?.header ?? '';
+    const rich = parseReplyRich(raw);
+    item.richSegs = rich.segs;
+    item.content = rich.plainText;
+    item.contentImages = rich.images;
+    item.video = rich.video;
+    item.videoCover = rich.videoCover;
+    item.light = (p.lights && p.lights > 0) ? p.lights : (p.allLightCount ?? 0);
+    item.replyCount = HupuApi.toIntAny(p.replies);
+    item.createDt = p.user?.createDt ?? '';
+    item.location = p.location ?? '';
+    item.isLz = p.lz === true;
+    HupuApi.mapSubQuote(p.quote, item);
     return item;
   }
 }

@@ -23,12 +23,12 @@ export class SettingsKey {
   static readonly AUTOPLAY_POST: string = 'autoplayPost';
 }
 
-/** 缓存上限默认/边界（MB） */
+/** 全软件缓存总上限默认/边界（MB），图片与数据缓存共享此预算 */
 export const DEFAULT_CACHE_MB: number = 512;
-export const MIN_CACHE_MB: number = 64;
-export const MAX_CACHE_MB: number = 4096;
-/** 常用档位（长按弹出的快捷选项） */
-export const CACHE_PRESETS: number[] = [128, 256, 512, 1024, 2048];
+export const MIN_CACHE_MB: number = 128;
+export const MAX_CACHE_MB: number = 2048;
+/** 常用档位 */
+export const CACHE_PRESETS: number[] = [128, 256, 512, 1024];
 
 export class AppSettings {
   private static pref(context: common.Context): preferences.Preferences {
@@ -73,24 +73,43 @@ export class AppSettings {
     return n;
   }
 
+  /** 图片磁盘缓存配额（总预算的 85%，剩余留给接口 JSON 数据缓存） */
+  static imageBudgetMb(totalMb: number): number {
+    return Math.max(64, Math.round(AppSettings.clampMb(totalMb) * 0.85));
+  }
+
+  /** 接口 JSON 数据缓存字节配额（总预算的 6%，限幅 8~32MB） */
+  static dataBudgetBytes(totalMb: number): number {
+    const rawMb: number = Math.max(8, Math.min(32, Math.round(AppSettings.clampMb(totalMb) * 0.06)));
+    return rawMb * 1024 * 1024;
+  }
+
   /**
-   * 按上限初始化 ImageKnife 磁盘缓存。
-   * 文件数按 ~128KB/张 估算（上限 MB × 8），保证"张数上限"与"容量上限"不互相打架。
+   * ImageKnife 张数上限放宽（按平均 ~25KB/张估算），保证由「字节容量配额」主导淘汰，
+   * 避免大量 10~25KB 缩略图在几十 MB 时就把张数上限顶死。
+   */
+  static imageMaxFiles(totalMb: number): number {
+    return Math.max(6000, AppSettings.imageBudgetMb(totalMb) * 40);
+  }
+
+  /**
+   * 初始化 ImageKnife 磁盘缓存（预算取图片子配额）。
+   * 调用前应通过 CacheManager 完成图片目录预清理，确保重扫时文件数远低于 maxFiles。
    */
   static async applyImageCache(context: common.Context, mb: number): Promise<void> {
     const size: number = AppSettings.clampMb(mb);
-    const maxFiles: number = Math.max(256, size * 8);
+    const imgMb: number = AppSettings.imageBudgetMb(size);
+    const maxFiles: number = AppSettings.imageMaxFiles(size);
     try {
-      await ImageKnife.getInstance().initFileCache(context, maxFiles, size * 1024 * 1024);
+      await ImageKnife.getInstance().initFileCache(context, maxFiles, imgMb * 1024 * 1024);
     } catch (e) {
     }
   }
 
-  /** 保存缓存上限并立即生效 */
+  /** 保存缓存上限并同步 AppStorage（磁盘与数据缓存由 CacheManager.onLimitChanged 统一生效） */
   static async setImageCacheMb(context: common.Context, mb: number): Promise<void> {
     const size: number = AppSettings.clampMb(mb);
     AppStorage.setOrCreate<number>(SettingsKey.IMAGE_CACHE_MB, size);
-    await AppSettings.applyImageCache(context, size);
     try {
       const pref: preferences.Preferences = AppSettings.pref(context);
       await pref.put(KEY_IMAGE_CACHE_MB, size);

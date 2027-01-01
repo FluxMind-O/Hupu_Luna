@@ -2,7 +2,7 @@ import { FavStore, FavRecord } from '../database/FavStore';
 import { common } from '@kit.AbilityKit';
 import { LoadState, StateView } from '../views/StateView';
 import { Spacing, FontSize, RouteName } from '../common/Theme';
-import { SessionManager, HupuUserInfo } from '../network/SessionManager';
+import { SessionManager, HupuUserInfo, SessionVerifyResult, SessionVerifyStatus } from '../network/SessionManager';
 import { MyApi, MyProfile } from '../network/MyApi';
 
 @Component
@@ -99,11 +99,12 @@ export struct ProfilePage {
 
   private async refreshUser(): Promise<void> {
     const seq: number = ++this.refreshSeq;
-    const u: HupuUserInfo | null = await SessionManager.verify();
+    const result: SessionVerifyResult = await SessionManager.verifyDetailed();
     if (seq !== this.refreshSeq) {
       return;
     }
-    if (u !== null) {
+    if (result.status === SessionVerifyStatus.VALID && result.user !== null) {
+      const u: HupuUserInfo = result.user;
       this.loginUser = u;
       // 拉用户主页 userInfoData（主题帖数/回帖数/声望/等级/加入天数，均为全站总数）
       this.profileLoading = true;
@@ -127,7 +128,7 @@ export struct ProfilePage {
       if (p === null || !p.fromCard) {
         this.scheduleCardRetry(u.uid, seq);
       }
-    } else {
+    } else if (result.status === SessionVerifyStatus.INVALID) {
       await SessionManager.logout(this.getCtx());
       this.loginUser = new HupuUserInfo();
     }

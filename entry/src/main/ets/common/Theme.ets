@@ -34,6 +34,8 @@ export class RouteName {
   static readonly SETTINGS: string = 'Settings';
   static readonly MATCH_SCORE: string = 'MatchScore';
   static readonly MATCH_LIST: string = 'MatchList';
+  static readonly LOL_SCHEDULE: string = 'LolSchedule';
+  static readonly LOL_MATCH_SCORE: string = 'LolMatchScore';
   static readonly MATCH_REPORT: string = 'MatchReport';
   static readonly PLAYER_SCORE: string = 'PlayerScore';
   static readonly PLAYER_PROFILE: string = 'PlayerProfile';
@@ -41,4 +43,5 @@ export class RouteName {
   static readonly USER_SPACE: string = 'UserSpace';
   static readonly CREATE_THREAD: string = 'CreateThread';
   static readonly LIVE_WEB: string = 'LiveWeb';
+  static readonly FQZB_DEMO: string = 'FqzbDemo';
 }

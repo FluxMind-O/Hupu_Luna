@@ -31,6 +31,7 @@ export struct UserSpacePage {
   @State listState: LoadState = LoadState.Loading;
   /** 目标 puid：空 = 本人；非空 = 他人主页 */
   private targetPuid: string = '';
+  private listSeq: number = 0;
   param: string = '';
 
   aboutToAppear(): void {
@@ -117,13 +118,21 @@ export struct UserSpacePage {
   }
 
   private async loadList(): Promise<void> {
+    const seq: number = ++this.listSeq;
+    const tab: number = this.tab;
     this.listState = LoadState.Loading;
     try {
-      const path: string = this.tab === 0 ? '/my/userthreads' : '/my/userreplies';
-      this.threads = await MyApi.getMyThreads(path);
-      this.listState = this.threads.length > 0 ? LoadState.Ready : LoadState.Empty;
+      const path: string = tab === 0 ? '/my/userthreads' : '/my/userreplies';
+      const threads: MyThreadItem[] = await MyApi.getMyThreads(path);
+      if (seq !== this.listSeq || tab !== this.tab) {
+        return;
+      }
+      this.threads = threads;
+      this.listState = threads.length > 0 ? LoadState.Ready : LoadState.Empty;
     } catch (e) {
-      this.listState = LoadState.Error;
+      if (seq === this.listSeq && tab === this.tab) {
+        this.listState = LoadState.Error;
+      }
     }
   }
 

@@ -1,7 +1,7 @@
-import { ImageKnife, CacheStrategy } from '@ohos/imageknife';
+import { CacheManager } from '../database/CacheManager';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { Spacing, Radius, RouteName } from '../common/Theme';
-import { SessionManager, HupuUserInfo } from '../network/SessionManager';
+import { SessionManager, HupuUserInfo, SessionVerifyResult, SessionVerifyStatus } from '../network/SessionManager';
 import { AppSettings, CACHE_PRESETS, DEFAULT_CACHE_MB, MIN_CACHE_MB, MAX_CACHE_MB } from '../common/AppSettings';
 import { AppNavBar } from '../views/AppNavBar';
 
@@ -21,8 +21,6 @@ export struct SettingsPage {
   /** 缓存上限编辑面板（长按缓存行唤起） */
   @State showCacheEditor: boolean = false;
   @State cacheInput: string = '';
-  /** 图片磁盘缓存已用大小（MB） */
-  @State cacheUsedMb: number = 0;
 
   aboutToAppear(): void {
     try {
@@ -33,7 +31,6 @@ export struct SettingsPage {
     } catch (e) {
     }
     this.initSession();
-    this.refreshCacheUsage();
   }
 
   private async initSession(): Promise<void> {
@@ -50,10 +47,10 @@ export struct SettingsPage {
       this.loginUser = new HupuUserInfo();
       return;
     }
-    const u: HupuUserInfo | null = await SessionManager.verify();
-    if (u !== null) {
-      this.loginUser = u;
-    } else {
+    const result: SessionVerifyResult = await SessionManager.verifyDetailed();
+    if (result.status === SessionVerifyStatus.VALID && result.user !== null) {
+      this.loginUser = result.user;
+    } else if (result.status === SessionVerifyStatus.INVALID) {
       await SessionManager.logout(this.getCtx());
       this.toast('登录已失效，请重新注入 Cookie');
     }
@@ -68,24 +65,6 @@ export struct SettingsPage {
       this.getUIContext().getPromptAction().showToast({ message: msg });
     } catch (e) {
     }
-  }
-
-  /** 读取图片磁盘缓存当前占用（MB） */
-  private refreshCacheUsage(): void {
-    try {
-      const used: number | undefined = ImageKnife.getInstance().getCurrentCacheSize(CacheStrategy.File);
-      this.cacheUsedMb = used === undefined || used < 0 ? 0 : used / 1024 / 1024;
-    } catch (e) {
-      this.cacheUsedMb = 0;
-    }
-  }
-
-  /** 缓存占用文案（保留一位小数） */
-  private cacheUsedText(): string {
-    if (this.cacheUsedMb < 1) {
-      return `${(this.cacheUsedMb * 1024).toFixed(0)} KB`;
-    }
-    return `${this.cacheUsedMb.toFixed(1)} MB`;
   }
 
   /** 打开缓存上限编辑面板（长按触发） */
@@ -106,10 +85,12 @@ export struct SettingsPage {
       this.toast(`请输入 ${MIN_CACHE_MB} – ${MAX_CACHE_MB} 之间的数值`);
       return;
     }
-    await AppSettings.setImageCacheMb(this.getCtx(), n);
+    const size: number = AppSettings.clampMb(n);
+    await AppSettings.setImageCacheMb(this.getCtx(), size);
     this.showCacheEditor = false;
-    this.refreshCacheUsage();
-    this.toast(`缓存上限已设为 ${AppSettings.clampMb(n)} MB`);
+    this.toast(`缓存上限已设为 ${size} MB`);
+    // 后台异步执行智能清理与上限收敛，不阻塞设置页交互
+    CacheManager.onLimitChanged(this.getCtx()).catch(() => {});
   }
 
   /** 注入 Cookie：保存并实测验证 */
@@ -124,14 +105,16 @@ export struct SettingsPage {
     }
     this.verifying = true;
     try {
-      const u: HupuUserInfo | null = await SessionManager.saveAndVerify(this.getCtx(), input);
-      if (u !== null) {
-        this.loginUser = u;
+      const result: SessionVerifyResult = await SessionManager.saveAndVerifyDetailed(this.getCtx(), input);
+      if (result.status === SessionVerifyStatus.VALID && result.user !== null) {
+        this.loginUser = result.user;
         this.showCookieEditor = false;
         this.cookieInput = '';
-        this.toast(`欢迎，${u.username}`);
-      } else {
+        this.toast(`欢迎，${result.user.username}`);
+      } else if (result.status === SessionVerifyStatus.INVALID) {
         this.toast('验证失败：Cookie 无效或已过期');
+      } else {
+        this.toast('网络异常，暂未更换 Cookie，请稍后重试');
       }
     } catch (e) {
       this.toast('验证失败，请检查网络');
@@ -348,13 +331,13 @@ export struct SettingsPage {
     }
   }
 
-  /** 存储设置（第三位）：只有缓存上限，点击右侧箭头自定义 */
+  /** 存储设置：只保留一个「缓存上限」选择入口（清理全自动在后台智能完成） */
   @Builder
   StorageSection() {
     this.SectionTitle('存储设置')
-    Column({ space: 2 }) {
+    Column() {
       Row() {
-        Text('图片缓存上限')
+        Text('缓存上限')
           .fontSize(15)
           .fontColor($r('app.color.text_primary'))
         Blank()
@@ -367,19 +350,10 @@ export struct SettingsPage {
           .margin({ left: 4 })
       }
       .width('100%')
-      .height(50)
+      .height(52)
       .onClick(() => {
         this.openCacheEditor();
       })
-
-      Text(`已占用 ${this.cacheUsedText()} · 点击右侧箭头可自定义`)
-        .fontSize(11)
-        .fontColor($r('app.color.text_tertiary'))
-        .width('100%')
-        .padding({ bottom: 10 })
-        .onClick(() => {
-          this.openCacheEditor();
-        })
     }
     .width('100%')
     .padding({ left: 14, right: 14 })
@@ -395,7 +369,7 @@ export struct SettingsPage {
   @Builder
   CacheEditor() {
     Column({ space: 10 }) {
-      Text(`缓存上限（${MIN_CACHE_MB} – ${MAX_CACHE_MB} MB）`)
+      Text(`选择缓存上限（${MIN_CACHE_MB} ~ ${MAX_CACHE_MB} MB）`)
         .fontSize(12)
         .fontColor($r('app.color.text_secondary'))
         .width('100%')
@@ -485,6 +459,28 @@ export struct SettingsPage {
     .borderRadius(Radius.md)
   }
 
+  /** 实验功能（第五位）：第三方直播源可行性测试入口 */
+  @Builder
+  LabSection() {
+    this.SectionTitle('实验功能')
+    Column() {
+      this.RowItem('飞球直播（第三方源 · 可行性测试）', true, false, () => {
+        this.pageStack.pushPathByName(RouteName.FQZB_DEMO, '');
+      })
+      Divider().color($r('app.color.divider'))
+      Text('仅供验证第三方直播源是否可接入，内容来自 fqzb213.com，与虎扑无关。')
+        .fontSize(11)
+        .lineHeight(16)
+        .fontColor($r('app.color.text_tertiary'))
+        .width('100%')
+        .padding({ top: 8, bottom: 10 })
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14 })
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(Radius.md)
+  }
+
   @Builder
   SwitchRow(title: string, desc: string, value: boolean, onToggle: (on: boolean) => void) {
     Row({ space: 12 }) {
@@ -520,6 +516,7 @@ export struct SettingsPage {
             this.AccountSection()
             this.StorageSection()
             this.PlaybackSection()
+            this.LabSection()
 
             Text('数据来源：m.hupu.com / bbs.hupu.com 公开页面')
               .fontSize(11)

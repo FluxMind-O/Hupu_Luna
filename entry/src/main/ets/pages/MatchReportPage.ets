@@ -19,6 +19,8 @@ export struct MatchReportPage {
   @State awayScore: string = '';
   @State stage: string = '';
   @State pageTitle: string = '比赛战报';
+  @State matchStatus: string = '';
+  @State statusDesc: string = '';
   @State report: BattleReport = new BattleReport();
   @State state: LoadState = LoadState.Loading;
   private matchId: string = '';
@@ -48,7 +50,30 @@ export struct MatchReportPage {
         this.pageTitle = parts[10];
       }
     }
+    if (parts.length >= 12) {
+      this.matchStatus = parts[11];
+    }
+    if (parts.length >= 13) {
+      this.statusDesc = parts[12];
+    }
     this.load();
+  }
+
+  private isLive(): boolean {
+    return this.matchStatus === 'INPROGRESS' || this.matchStatus === 'STARTED';
+  }
+
+  private statusLine(): string {
+    if (this.statusDesc.length > 0) {
+      return this.statusDesc;
+    }
+    if (this.isLive()) {
+      return '进行中';
+    }
+    if (this.matchStatus === 'NOTSTARTED' || this.matchStatus === 'SCHEDULED') {
+      return '未开始';
+    }
+    return '全场结束';
   }
 
   private async load(): Promise<void> {
@@ -93,10 +118,10 @@ export struct MatchReportPage {
         Text(this.homeScore.length > 0 ? `${this.homeScore} - ${this.awayScore}` : 'VS')
           .fontSize(26)
           .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary'))
-        Text('全场结束')
+          .fontColor(this.isLive() ? $r('app.color.brand_primary') : $r('app.color.text_primary'))
+        Text(this.statusLine())
           .fontSize(10)
-          .fontColor($r('app.color.text_tertiary'))
+          .fontColor(this.isLive() ? $r('app.color.brand_primary') : $r('app.color.text_tertiary'))
       }
       .width(140)
       .alignItems(HorizontalAlign.Center)

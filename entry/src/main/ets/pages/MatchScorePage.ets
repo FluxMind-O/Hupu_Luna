@@ -7,6 +7,7 @@ import {
   BattleEvent,
   BattleStat,
   MatchLiveInfo,
+  MatchItem,
   LiveTvEntry,
   LiveVideoEntry
 } from '../model/Models';
@@ -17,6 +18,20 @@ import { ImageKnifeComponent } from '@ohos/imageknife';
 import { AppNavBar } from '../views/AppNavBar';
 
 const STAR_COUNT: number = 5;
+
+/** 跳转球员个人评分页时预带的上下文数据：详情页首帧零网络即可渲染资料卡与比分头 */
+class PlayerScoreNavPayload {
+  matchId: string = '';
+  playerId: string = '';
+  fallbackName: string = '';
+  teamId: string = '';
+  league: string = 'NBA';
+  homeScore: string = '';
+  awayScore: string = '';
+  homeLogo: string = '';
+  awayLogo: string = '';
+  row: PlayerScoreRow = new PlayerScoreRow();
+}
 
 /** 球员评分页（比赛两队球员的 JRs 评分，对齐官方版式） */
 @Component
@@ -32,6 +47,11 @@ export struct MatchScorePage {
   @State awayScore: string = '';
   @State stage: string = '';
   @State leagueTitle: string = '球员评分';
+  /** 比赛状态（COMPLETED / INPROGRESS / NOTSTARTED）与状态描述（节次/剩余时间） */
+  @State matchStatus: string = '';
+  @State statusDesc: string = '';
+  private liveTimer: number = -1;
+  private liveRefreshing: boolean = false;
   @State homePlayers: PlayerScoreRow[] = [];
   @State awayPlayers: PlayerScoreRow[] = [];
   @State state: LoadState = LoadState.Loading;
@@ -73,21 +93,135 @@ export struct MatchScorePage {
         this.leagueTitle = parts[10];
       }
     }
+    if (parts.length >= 12) {
+      this.matchStatus = parts[11];
+    }
+    if (parts.length >= 13) {
+      this.statusDesc = parts[12];
+    }
     this.load();
+  }
+
+  aboutToDisappear(): void {
+    this.stopLivePolling();
   }
 
   private async load(): Promise<void> {
     this.state = LoadState.Loading;
     try {
-      const hp: PlayerScoreRow[] = await NbaApi.getMatchScores(this.matchId, this.homeTeamId);
-      const ap: PlayerScoreRow[] = await NbaApi.getMatchScores(this.matchId, this.awayTeamId);
-      this.homePlayers = hp;
-      this.awayPlayers = ap;
-      this.state = hp.length > 0 || ap.length > 0 ? LoadState.Ready : LoadState.Empty;
+      const pair = await Promise.all([
+        NbaApi.getMatchScores(this.matchId, this.homeTeamId),
+        NbaApi.getMatchScores(this.matchId, this.awayTeamId)
+      ]);
+      this.homePlayers = pair[0];
+      this.awayPlayers = pair[1];
+      // 进行中/未开始时评分可能为空或尚未生成，仍展示页面框架与实时状态
+      this.state = LoadState.Ready;
       this.loadReport();
+      this.startLivePolling();
+      // 后台预取本场官方评分主体（含 itemNo/分布/主题色），用户点进个人评分页时直接命中缓存
+      this.prefetchScoreSubjects();
     } catch (e) {
       this.state = LoadState.Error;
     }
+  }
+
+  /** 预取本场评分主体到内存与磁盘缓存（静默失败，不阻塞列表） */
+  private prefetchScoreSubjects(): void {
+    const lg: string = this.leaguePath() === 'cba' ? 'CBA' : 'NBA';
+    NbaApi.getMatchScoreSubjects(this.matchId, lg, getContext(this)).catch(() => {});
+  }
+
+  /** 是否进行中 */
+  private isLive(): boolean {
+    return this.matchStatus === 'INPROGRESS' || this.matchStatus === 'STARTED';
+  }
+
+  /** 是否已结束 */
+  private isCompleted(): boolean {
+    return this.matchStatus === 'COMPLETED' || this.matchStatus === 'FINISHED';
+  }
+
+  /** 头部状态文案：进行中显示节次/剩余时间，已结束显示已结束 */
+  private statusLine(): string {
+    if (this.statusDesc.length > 0) {
+      return this.statusDesc;
+    }
+    if (this.isLive()) {
+      return '比赛进行中';
+    }
+    if (this.isCompleted()) {
+      return '已结束';
+    }
+    return '未开始';
+  }
+
+  /** 空数据提示（进行中 / 未开始 / 无数据） */
+  private emptyHintText(): string {
+    if (this.isLive()) {
+      return '比赛进行中，球员评分加载中…';
+    }
+    if (this.matchStatus === 'NOTSTARTED' || this.matchStatus === 'SCHEDULED') {
+      return '比赛尚未开始，暂无球员评分';
+    }
+    return '本场暂无球员数据';
+  }
+
+  /** 进行中比赛：定时刷新比分 / 节次与球员评分 */
+  private startLivePolling(): void {
+    if (!this.isLive() || this.liveTimer >= 0) {
+      return;
+    }
+    this.liveTimer = setInterval(() => {
+      this.refreshLive();
+    }, 15000);
+  }
+
+  private stopLivePolling(): void {
+    if (this.liveTimer >= 0) {
+      clearInterval(this.liveTimer);
+      this.liveTimer = -1;
+    }
+  }
+
+  private async refreshLive(): Promise<void> {
+    if (this.liveRefreshing || !this.isLive()) {
+      return;
+    }
+    this.liveRefreshing = true;
+    try {
+      const snap: MatchItem | null = await NbaApi.getMatchSnapshot(this.matchId, this.leaguePath());
+      if (snap !== null) {
+        if (snap.homeScore.length > 0) {
+          this.homeScore = snap.homeScore;
+        }
+        if (snap.awayScore.length > 0) {
+          this.awayScore = snap.awayScore;
+        }
+        this.matchStatus = snap.status;
+        if (snap.statusDesc.length > 0) {
+          this.statusDesc = snap.statusDesc;
+        } else if (snap.statusCn.length > 0) {
+          this.statusDesc = snap.statusCn;
+        }
+        if (snap.stage.length > 0) {
+          this.stage = snap.stage;
+        }
+        if (!this.isLive()) {
+          this.stopLivePolling();
+        }
+      }
+      const hp: PlayerScoreRow[] = await NbaApi.getMatchScores(this.matchId, this.homeTeamId, true);
+      const ap: PlayerScoreRow[] = await NbaApi.getMatchScores(this.matchId, this.awayTeamId, true);
+      if (hp.length > 0) {
+        this.homePlayers = hp;
+      }
+      if (ap.length > 0) {
+        this.awayPlayers = ap;
+      }
+    } catch (e) {
+    }
+    this.liveRefreshing = false;
   }
 
   /** 战报（懒加载，与评分互不影响） */
@@ -126,7 +260,7 @@ export struct MatchScorePage {
 
   /** 直播页路径联赛段（nba / cba） */
   private leaguePath(): string {
-    return this.leagueTitle.toLowerCase() === 'cba' ? 'cba' : 'nba';
+    return this.leagueTitle.toLowerCase().indexOf('cba') >= 0 ? 'cba' : 'nba';
   }
 
   /** 当前选中的官方直播流 */
@@ -181,6 +315,17 @@ export struct MatchScorePage {
     return n;
   }
 
+  /** 页签内空数据提示 */
+  @Builder
+  EmptyHint(msg: string) {
+    Text(msg)
+      .fontSize(13)
+      .fontColor($r('app.color.text_tertiary'))
+      .width('100%')
+      .textAlign(TextAlign.Center)
+      .padding({ top: 40, bottom: 40 })
+  }
+
   @Builder
   ScoreHeader() {
     Row() {
@@ -211,7 +356,23 @@ export struct MatchScorePage {
         Text(this.homeScore.length > 0 ? `${this.homeScore} - ${this.awayScore}` : 'VS')
           .fontSize(28)
           .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary'))
+          .fontColor(this.isLive() ? $r('app.color.brand_primary') : $r('app.color.text_primary'))
+        if (this.matchStatus.length > 0) {
+          Row({ space: 4 }) {
+            if (this.isLive()) {
+              Row()
+                .width(6)
+                .height(6)
+                .borderRadius(3)
+                .backgroundColor($r('app.color.brand_primary'))
+            }
+            Text(this.statusLine())
+              .fontSize(11)
+              .fontColor(this.isLive() ? $r('app.color.brand_primary') : $r('app.color.text_tertiary'))
+              .maxLines(1)
+          }
+          .alignItems(VerticalAlign.Center)
+        }
       }
       .width(140)
       .alignItems(HorizontalAlign.Center)
@@ -241,7 +402,7 @@ export struct MatchScorePage {
   TabBar() {
     Row({ space: 22 }) {
       Column({ space: 5 }) {
-        Text('虎扑评分')
+        Text(this.isLive() ? '实时评分' : '虎扑评分')
           .fontSize(15)
           .fontWeight(this.tabSel === 0 ? FontWeight.Medium : FontWeight.Normal)
           .fontColor(this.tabSel === 0 ? $r('app.color.text_primary') : $r('app.color.text_secondary'))
@@ -271,7 +432,7 @@ export struct MatchScorePage {
       })
 
       Column({ space: 5 }) {
-        Text('战报')
+        Text(this.isLive() ? '直播' : '战报')
           .fontSize(15)
           .fontWeight(this.tabSel === 2 ? FontWeight.Medium : FontWeight.Normal)
           .fontColor(this.tabSel === 2 ? $r('app.color.text_primary') : $r('app.color.text_secondary'))
@@ -426,8 +587,18 @@ export struct MatchScorePage {
     .padding({ left: Spacing.lg, right: Spacing.lg, top: 12, bottom: 12 })
     .backgroundColor($r('app.color.bg_card'))
     .onClick(() => {
-      this.pageStack.pushPathByName(RouteName.PLAYER_SCORE,
-        `${this.matchId}||${p.playerId}||${p.name}||${p.teamId}`);
+      const payload: PlayerScoreNavPayload = new PlayerScoreNavPayload();
+      payload.matchId = this.matchId;
+      payload.playerId = p.playerId;
+      payload.fallbackName = p.name;
+      payload.teamId = p.teamId;
+      payload.league = this.leaguePath() === 'cba' ? 'CBA' : 'NBA';
+      payload.homeScore = this.homeScore;
+      payload.awayScore = this.awayScore;
+      payload.homeLogo = this.homeLogo;
+      payload.awayLogo = this.awayLogo;
+      payload.row = p;
+      this.pageStack.pushPathByName(RouteName.PLAYER_SCORE, JSON.stringify(payload));
     })
   }
 
@@ -732,26 +903,38 @@ export struct MatchScorePage {
           }
 
           if (this.tabSel === 0) {
-            ForEach(this.ratingSort(this.currentPlayers()), (p: PlayerScoreRow) => {
+            if (this.currentPlayers().length === 0) {
               ListItem() {
-                Column() {
-                  this.RatingCard(p)
-                  Divider().color($r('app.color.divider')).margin({ left: Spacing.lg, right: Spacing.lg })
-                }
+                this.EmptyHint(this.emptyHintText())
               }
-            }, (p: PlayerScoreRow) => `rt_${p.playerId}`)
+            } else {
+              ForEach(this.ratingSort(this.currentPlayers()), (p: PlayerScoreRow) => {
+                ListItem() {
+                  Column() {
+                    this.RatingCard(p)
+                    Divider().color($r('app.color.divider')).margin({ left: Spacing.lg, right: Spacing.lg })
+                  }
+                }
+              }, (p: PlayerScoreRow) => `rt_${p.playerId}`)
+            }
           } else if (this.tabSel === 1) {
             ListItem() {
               this.StatsHeaderRow()
             }
-            ForEach(this.ratingSort(this.currentPlayers()), (p: PlayerScoreRow) => {
+            if (this.currentPlayers().length === 0) {
               ListItem() {
-                Column() {
-                  this.StatsRow(p)
-                  Divider().color($r('app.color.divider')).margin({ left: Spacing.lg, right: Spacing.lg })
-                }
+                this.EmptyHint(this.emptyHintText())
               }
-            }, (p: PlayerScoreRow) => `st_${p.playerId}`)
+            } else {
+              ForEach(this.ratingSort(this.currentPlayers()), (p: PlayerScoreRow) => {
+                ListItem() {
+                  Column() {
+                    this.StatsRow(p)
+                    Divider().color($r('app.color.divider')).margin({ left: Spacing.lg, right: Spacing.lg })
+                  }
+                }
+              }, (p: PlayerScoreRow) => `st_${p.playerId}`)
+            }
           } else {
             ListItem() {
               Column() {
@@ -814,7 +997,7 @@ export struct MatchScorePage {
                   }
                 }, (e: BattleEvent, idx: number) => `re_${idx}_${e.title.length}`)
               }
-            } else if (this.reportState === LoadState.Loading) {
+            } else if (this.reportState === LoadState.Loading && !this.isLive()) {
               ListItem() {
                 Column() {
                   LoadingProgress()
@@ -826,14 +1009,13 @@ export struct MatchScorePage {
                 .padding({ top: 40, bottom: 40 })
                 .alignItems(HorizontalAlign.Center)
               }
+            } else if (this.isLive()) {
+              ListItem() {
+                this.EmptyHint('比赛进行中，完整战报将在赛后更新')
+              }
             } else {
               ListItem() {
-                Text('本场暂无战报数据')
-                  .fontSize(13)
-                  .fontColor($r('app.color.text_tertiary'))
-                  .width('100%')
-                  .textAlign(TextAlign.Center)
-                  .padding({ top: 40, bottom: 40 })
+                this.EmptyHint('本场暂无战报数据')
               }
             }
           }
@@ -878,6 +1060,12 @@ export struct MatchScorePage {
       }
     }
     .hideTitleBar(true)
+    .onHidden(() => {
+      this.stopLivePolling();
+    })
+    .onShown(() => {
+      this.startLivePolling();
+    })
     .backgroundColor($r('app.color.bg_page'))
   }
 }

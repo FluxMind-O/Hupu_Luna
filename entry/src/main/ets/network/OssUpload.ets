@@ -17,6 +17,11 @@ const MODULE_IMG: string = 'editor-oss';
 /** 视频上传模块（host=v.hoopchina.com.cn） */
 const MODULE_VIDEO: string = 'editor-video-oss';
 const PATH_EDITOR: string = '/editor';
+/** 回复专用图片上传模块（逆向自官方 reply-compact-editor bundle） */
+const MODULE_REPLY_IMG: string = 'reply-oss';
+const PATH_REPLY: string = '/reply';
+const APP_ID_REPLY: string = 'sHCGmnf6Q22giqt5BD8dvZY8lB4=';
+const SECRET_REPLY: string = 'tsB7gwSsXPo9UTtSYFcPdtfckis=';
 
 /** STS 凭证（接口返回） */
 class StsCredential {
@@ -62,25 +67,26 @@ interface StsRespDto {
  *   注意月/日不补零（官方用 toLocaleString 后替换分隔符）。
  */
 export class OssUpload {
-  private static cred: StsCredential | null = null;
+  /** 按模块缓存凭证：图片/回复图片/视频模块互不覆盖 */
+  private static credMap: Map<string, StsCredential> = new Map();
 
   /** 获取（并缓存）STS 临时凭证，过期前 5 分钟自动续期 */
-  private static async ensureCredential(video: boolean): Promise<StsCredential> {
-    const cached: StsCredential | null = OssUpload.cred;
-    if (cached !== null && cached.expireMs - Date.now() > 5 * 60 * 1000) {
+  private static async ensureCredential(moduleName: string, pathName: string,
+    appId: string, secretKey: string): Promise<StsCredential> {
+    const cached: StsCredential | undefined = OssUpload.credMap.get(moduleName);
+    if (cached !== undefined && cached.expireMs - Date.now() > 5 * 60 * 1000) {
       return cached;
     }
     if (!SessionManager.hasCookie()) {
-      throw new Error('未登录，请先在设置页注入 Cookie');
+      throw new Error('未登录，请先登录虎扑账号');
     }
-    const moduleName: string = video ? MODULE_VIDEO : MODULE_IMG;
     const ts: string = CryptoUtil.nowMs();
     const toSign: string =
-      `action=1&appId=${APP_ID}&module=${moduleName}&path=${PATH_EDITOR}&timestamp=${ts}`;
-    const sign: string = await CryptoUtil.hmacSha1Base64UrlSafe(toSign, SECRET_KEY);
+      `action=1&appId=${appId}&module=${moduleName}&path=${pathName}&timestamp=${ts}`;
+    const sign: string = await CryptoUtil.hmacSha1Base64UrlSafe(toSign, secretKey);
     const qs: string =
-      `action=1&appId=${encodeURIComponent(APP_ID)}&module=${encodeURIComponent(moduleName)}` +
-        `&path=${encodeURIComponent(PATH_EDITOR)}&timestamp=${ts}&sign=${encodeURIComponent(sign)}&cookie=`;
+      `action=1&appId=${encodeURIComponent(appId)}&module=${encodeURIComponent(moduleName)}` +
+        `&path=${encodeURIComponent(pathName)}&timestamp=${ts}&sign=${encodeURIComponent(sign)}&cookie=`;
     const url: string = `${STS_URL}?${qs}`;
 
     const request = http.createHttp();
@@ -121,7 +127,7 @@ export class OssUpload {
       if (cred.bucket.length === 0 || cred.accessKey.length === 0 || cred.domains.length === 0) {
         throw new Error('上传凭证不完整');
       }
-      OssUpload.cred = cred;
+      OssUpload.credMap.set(moduleName, cred);
       return cred;
     } finally {
       request.destroy();
@@ -132,7 +138,12 @@ export class OssUpload {
    * 对象路径（对齐官方规则）
    * @param ext 扩展名（不含点），空则用 png
    */
-  private static buildObjectName(ext: string): string {
+  private static buildObjectName(ext: string, isReplyImg: boolean = false): string {
+    const e: string = ext.length > 0 ? ext : 'png';
+    if (isReplyImg) {
+      // 官方回复图床路径：reply/{时间戳}-{随机}.{ext}
+      return `reply/${Date.now()}-${CryptoUtil.randomName()}.${e}`;
+    }
     const now: Date = new Date();
     // 官方用 Asia/Shanghai 时区的本地时间，且月/日不补零
     const y: number = now.getFullYear();
@@ -141,8 +152,6 @@ export class OssUpload {
     const h: number = now.getHours();
     const mi: number = now.getMinutes();
     const s: number = now.getSeconds();
-    const p2 = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
-    const e: string = ext.length > 0 ? ext : 'png';
     return `editor/${y}-${mo}-${da}/${h}-${mi}-${s}/${CryptoUtil.randomName()}.${e}`;
   }
 
@@ -159,18 +168,25 @@ export class OssUpload {
    * @returns 公网可访问的图片地址
    */
   static async uploadImage(data: Uint8Array, ext: string, contentType: string): Promise<string> {
-    return OssUpload.putObject(data, ext, contentType, MODULE_IMG, false);
+    return OssUpload.putObject(data, ext, contentType, MODULE_IMG, false, PATH_EDITOR, APP_ID, SECRET_KEY, false);
   }
 
-  /** 上传视频字节到虎扑视频图床（小文件单次 PUT，大文件建议分片） */
+  /** 上传回复配图字节（使用官方 reply-oss 模块，对齐 PC 回复编辑器） */
+  static async uploadReplyImage(data: Uint8Array, ext: string, contentType: string): Promise<string> {
+    return OssUpload.putObject(data, ext, contentType, MODULE_REPLY_IMG, false,
+      PATH_REPLY, APP_ID_REPLY, SECRET_REPLY, true);
+  }
+
+  /** 上传视频字节到虎扑视频图床（单次 PUT，超时会自动报错） */
   static async uploadVideo(data: Uint8Array, ext: string, contentType: string): Promise<string> {
-    return OssUpload.putObject(data, ext, contentType, MODULE_VIDEO, true);
+    return OssUpload.putObject(data, ext, contentType, MODULE_VIDEO, true, PATH_EDITOR, APP_ID, SECRET_KEY, false);
   }
 
   private static async putObject(data: Uint8Array, ext: string, contentType: string,
-    moduleName: string, video: boolean): Promise<string> {
-    const cred: StsCredential = await OssUpload.ensureCredential(video);
-    const object: string = OssUpload.buildObjectName(ext);
+    moduleName: string, video: boolean, pathName: string, appId: string, secretKey: string,
+    isReplyImg: boolean): Promise<string> {
+    const cred: StsCredential = await OssUpload.ensureCredential(moduleName, pathName, appId, secretKey);
+    const object: string = OssUpload.buildObjectName(ext, isReplyImg);
     const date: string = OssUpload.gmtDate();
 
     // StringToSign（阿里云 OSS v1 签名）
@@ -197,14 +213,14 @@ export class OssUpload {
       });
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
         hilog.error(DOMAIN, TAG, 'oss put failed code=%{public}d', resp.responseCode);
-        throw new Error(`图片上传失败（${resp.responseCode}）`);
+        throw new Error(`${video ? '视频' : '图片'}上传失败（${resp.responseCode}）`);
       }
       const domain: string = cred.domains[0];
       const base: string = domain.endsWith('/') ? domain : `${domain}/`;
       hilog.info(DOMAIN, TAG, 'oss put ok');
       return `${base}${object}`;
     } catch (e) {
-      if (e instanceof Error && e.message.indexOf('图片上传失败') >= 0) {
+      if (e instanceof Error && (e.message.indexOf('图片上传失败') >= 0 || e.message.indexOf('视频上传失败') >= 0)) {
         throw e;
       }
       throw new Error(`上传失败：${e instanceof Error ? e.message : '网络异常'}`);
@@ -215,6 +231,6 @@ export class OssUpload {
 
   /** 清除缓存凭证（凭证失效时重试用） */
   static invalidate(): void {
-    OssUpload.cred = null;
+    OssUpload.credMap.clear();
   }
 }

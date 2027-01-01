@@ -3,12 +3,15 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { preferences } from '@kit.ArkData';
 import { AppSettings } from '../common/AppSettings';
+import { ChannelCatalog } from '../common/Channels';
+import { CacheManager } from '../database/CacheManager';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'HupuLuna';
 const STORE_NAME: string = 'hupluna_settings';
-const KEY_CHANNELS: string = 'channel_ids';
-const KEY_LAST_CHANNEL: string = 'last_channel_id';
+const KEY_CHANNELS: string = 'channel_ids_v3';
+const KEY_LAST_CHANNEL: string = 'last_channel_id_v3';
+const LEGACY_KEY_LAST_CHANNEL: string = 'last_channel_id';
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
@@ -37,10 +40,14 @@ export default class EntryAbility extends UIAbility {
       if (savedChannels.length > 0) {
         AppStorage.setOrCreate<string>('channelIdsJson', savedChannels);
       }
-      const saved: string = pref.getSync(KEY_LAST_CHANNEL, '') as string;
-      hilog.info(DOMAIN, TAG, 'restore channel saved=%{public}s', saved);
-      if (saved.length > 0) {
-        AppStorage.setOrCreate<string>('activeChannelId', saved);
+      const savedV3: string = pref.getSync(KEY_LAST_CHANNEL, '') as string;
+      const legacy: string = pref.getSync(LEGACY_KEY_LAST_CHANNEL, '') as string;
+      const resolvedLast: string = savedV3.length > 0
+        ? ChannelCatalog.migrateActiveId(savedV3)
+        : ChannelCatalog.migrateActiveId(legacy);
+      hilog.info(DOMAIN, TAG, 'restore channel v3 saved=%{public}s legacy=%{public}s', savedV3, legacy);
+      if (ChannelCatalog.has(resolvedLast) && (savedV3.length > 0 || legacy.length > 0)) {
+        AppStorage.setOrCreate<string>('activeChannelId', resolvedLast);
       }
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'restoreChannelState FAIL: %{public}s', String(e));
@@ -53,15 +60,8 @@ export default class EntryAbility extends UIAbility {
     // 首帧前恢复偏好设置（缓存上限 / 自动播放开关）
     AppSettings.restore(this.context);
 
-    // 初始化 ImageKnife 磁盘缓存（上限取用户设置，默认 512MB）
-    try {
-      const cacheMb: number = AppSettings.imageCacheMb();
-      AppSettings.applyImageCache(this.context, cacheMb).then(() => {
-        hilog.info(DOMAIN, TAG, 'ImageKnife file cache ready, limit=%{public}dMB', cacheMb);
-      });
-    } catch (e) {
-      hilog.warn(DOMAIN, TAG, 'ImageKnife init failed');
-    }
+    // 全软件缓存初始化：先安全预清理图片磁盘目录再挂载 ImageKnife，随后后台自动智能清理
+    CacheManager.initAtStartup(this.context).catch(() => {});
 
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
@@ -139,5 +139,6 @@ export default class EntryAbility extends UIAbility {
 
   onBackground(): void {
     hilog.info(DOMAIN, TAG, 'onBackground');
+    CacheManager.onAppBackground(this.context);
   }
 }

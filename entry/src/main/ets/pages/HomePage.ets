@@ -1,6 +1,7 @@
 import { HupuApi } from '../network/HupuApi';
 import { NbaApi } from '../network/NbaApi';
 import { SoccerApi } from '../network/SoccerApi';
+import { LolApi, LolNewsItem, LolNewsPage, LolScheduleData, LolScheduleMatch, LolMatchNavPayload } from '../network/LolApi';
 import { ThreadListItem, ThreadListPage, NbaNewsItem, MatchItem, MatchDay, HotRankItem, SoccerMatchItem } from '../model/Models';
 import { LoadState, StateView } from '../views/StateView';
 import { FeedSkeleton } from '../views/Skeleton';
@@ -21,7 +22,122 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
  * 版本号用于隔断历史缓存：本次修复了"中国足球/国际足球资讯"频道数据源错配，
  * 旧缓存中残留的错误内容（NBA 资讯）若继续命中会先于网络结果显示。
  */
-const HOME_CACHE_PREFIX: string = 'home2/';
+const HOME_CACHE_PREFIX: string = 'home3_lol/';
+
+/**
+ * 常驻视频播放器层（解决推荐流上下滑反复闪烁黑屏）：
+ * 1. Video 组件一旦挂载便**永不因暂停/滚动而销毁**，起停全部走 VideoController.start()/pause()：
+ *    暂停停留在最后一帧画面，继续播放从原位置无缝续播，绝不重新缓冲黑屏；
+ * 2. 首帧真正渲染完成（onStart/onUpdate）之前，封面图始终盖在 Video 之上兜底，**任何时刻都不会露出黑色 Surface**；
+ * 3. 处理挂载与状态切换竞态：加载途中被划走时，在 onPrepared/onStart 回调里立即按最新 wantActive 暂停。
+ */
+@Component
+struct FeedVideoLayer {
+  @Prop src: string = '';
+  @Prop @Watch('onActiveChange') active: boolean = false;
+  @Prop @Watch('onMutedChange') muted: boolean = true;
+  @Prop heightVp: number = 180;
+  @Prop coverUrl: string = '';
+
+  @State videoMounted: boolean = false;
+  @State frameReady: boolean = false;
+  private controller: VideoController = new VideoController();
+  private wantActive: boolean = false;
+
+  aboutToAppear(): void {
+    this.syncPlayState();
+  }
+
+  aboutToDisappear(): void {
+    this.wantActive = false;
+    try {
+      this.controller.pause();
+    } catch (e) {
+    }
+  }
+
+  onActiveChange(): void {
+    this.syncPlayState();
+  }
+
+  onMutedChange(): void {
+    // muted 属性通过 .muted(this.muted) 绑定实时生效，无需重建播放器
+  }
+
+  private syncPlayState(): void {
+    if (this.src.length === 0) {
+      this.wantActive = false;
+      return;
+    }
+    this.wantActive = this.active;
+    if (this.active) {
+      if (!this.videoMounted) {
+        // 首次起播时挂载 Video（autoPlay(true)），封面盖住直到首帧渲染完成
+        this.videoMounted = true;
+      } else {
+        try {
+          this.controller.start();
+        } catch (e) {
+        }
+      }
+    } else if (this.videoMounted) {
+      // 暂停而非销毁：画面停留在最后一帧，续播不重头开始
+      try {
+        this.controller.pause();
+      } catch (e) {
+      }
+    }
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.videoMounted && this.src.length > 0) {
+        Video({ src: this.src, controller: this.controller })
+          .autoPlay(true)
+          .muted(this.muted)
+          .loop(true)
+          .controls(false)
+          .objectFit(ImageFit.Cover)
+          .width('100%')
+          .height(this.heightVp)
+          .onStart(() => {
+            // 若回调时已经不希望播放（例如加载期间快速滑走），立刻暂停，防止状态撕裂
+            if (!this.wantActive) {
+              try {
+                this.controller.pause();
+              } catch (e) {
+              }
+              return;
+            }
+            this.frameReady = true;
+          })
+          .onUpdate((_e: PlaybackInfo) => {
+            if (this.wantActive && !this.frameReady) {
+              this.frameReady = true;
+            }
+          })
+          .onPause(() => {
+          })
+      }
+
+      // 首帧兜底封面：Video 尚未渲染首帧时始终由封面盖住（穿透触摸），彻底消除黑屏闪烁
+      if (!this.frameReady && this.coverUrl.length > 0) {
+        ImageKnifeComponent({
+          imageKnifeOption: {
+            loadSrc: thumbUrl(this.coverUrl, 640),
+            objectFit: ImageFit.Cover
+          }
+        })
+          .width('100%')
+          .height(this.heightVp)
+          .hitTestBehavior(HitTestMode.None)
+      }
+    }
+    .width('100%')
+    .height(this.heightVp)
+    .hitTestBehavior(HitTestMode.None)
+  }
+}
 
 /** 通用信息流行 */
 class FeedRow {
@@ -76,13 +192,33 @@ class StripItem {
   leagueName: string = '';
   league: string = '';
   done: boolean = false;
+  /** 比赛进行中（进行中也要允许点进详情看实时评分） */
+  live: boolean = false;
+  /** 比赛状态原始值（COMPLETED / INPROGRESS / NOTSTARTED） */
+  status: string = '';
+  /** 状态描述（如"第四节 剩2:20" / "已结束"） */
+  statusDesc: string = '';
   timeText: string = '';
   pv: string = '';
+  outBizType: string = '';
+  outBizNo: string = '';
+  scoreCountText: string = '';
+  intro: string = '';
 }
 
 /** 官方过滤频道的数据包 */
 class OfficialFeed {
   rows: FeedRow[] = [];
+  seen: Set<string> = new Set<string>();
+  fallback: boolean = false;
+}
+
+class OfficialPage {
+  rows: FeedRow[] = [];
+  seen: Set<string> = new Set<string>();
+  pageIndex: number = 0;
+  dryPages: number = 0;
+  hasMore: boolean = true;
 }
 
 /** 频道缓存快照（缓存优先渲染：先渲缓存再静默刷新） */
@@ -117,10 +253,14 @@ export struct HomePage {
   @State enterOffsetX: number = 0;
   /** 当前自动播放的视频帖 tid（推荐流；空=无） */
   @State playingTid: string = '';
-  /** 达到自动播放可见阈值的视频帖（滚动停止后择一播放） */
-  private visibleVideos: string[] = [];
-  /** 列表滚动中（滚动期间不切换播放，防抖省流） */
+  /** 各视频行实时可见比例（tid → ratio），用于滚动停止后挑选最优可见视频 */
+  private videoRatios: Map<string, number> = new Map<string, number>();
+  /** 列表滚动中（滚动期间不切台、不暂停销毁，停止后防抖挑选） */
   private listScrolling: boolean = false;
+  /** 滚动停止/可见性变化的防抖定时器（避免滑动途中反复切台闪烁） */
+  private idlePickTimer: number = -1;
+  /** 首页当前是否对用户可见（进入详情页/切后台时暂停解码，回来后原位续播） */
+  @State pageVisible: boolean = true;
   /** 内容区宽度缓存（vp，惰性计算） */
   private cachedContentW: number = 0;
   /** 官方频道已展示的 tid（翻页捞历史时去重，跨请求保持） */
@@ -398,34 +538,81 @@ export struct HomePage {
     return box;
   }
 
-  /** 视频可见性变化：维护可播集合；滚动中不抢播（停止后再决定播哪个） */
+  /** 视频可见比例变化：仅记录实时比例，滚动中不切台；非滚动中走防抖调度 */
   private onVideoAreaChange(tid: string, ratio: number): void {
-    const idx: number = this.visibleVideos.indexOf(tid);
-    const playable: boolean = ratio >= 0.6;
-    if (playable && idx < 0) {
-      this.visibleVideos.push(tid);
-      if (!this.listScrolling && this.autoplayFeed) {
-        this.startPlay(tid);
-      }
-    } else if (!playable && idx >= 0) {
-      this.visibleVideos.splice(idx, 1);
-      if (this.playingTid === tid) {
-        this.playingTid = '';
-      }
+    if (ratio <= 0.01) {
+      this.videoRatios.delete(tid);
+    } else {
+      this.videoRatios.set(tid, ratio);
+    }
+    if (!this.listScrolling) {
+      this.scheduleIdlePick();
     }
   }
 
-  /** 关闭"信息流自动播放"时立刻停掉正在播的视频 */
+  /** 关闭"信息流自动播放"时立刻停掉正在播的视频（暂停在最后一帧） */
   onAutoplayChanged(): void {
     if (!this.autoplayFeed && this.playingTid.length > 0) {
       this.playingTid = '';
+    } else if (this.autoplayFeed) {
+      this.scheduleIdlePick();
     }
   }
 
-  /** 开始播放某视频：每次换视频复位为静音（对齐官方，避免突然出声） */
+  /** 手动点播/换台：切换目标时复位静音；续播同一目标不改变用户当前静音设置 */
   private startPlay(tid: string): void {
-    this.playingTid = tid;
-    this.videoMuted = true;
+    if (this.playingTid !== tid) {
+      this.videoMuted = true;
+      this.playingTid = tid;
+    }
+  }
+
+  /** 防抖调度：180ms 内连续滚动/可见性抖动合并为一次最优选台 */
+  private scheduleIdlePick(): void {
+    if (this.idlePickTimer >= 0) {
+      clearTimeout(this.idlePickTimer);
+      this.idlePickTimer = -1;
+    }
+    this.idlePickTimer = setTimeout(() => {
+      this.idlePickTimer = -1;
+      this.applyIdlePick();
+    }, 180);
+  }
+
+  private applyIdlePick(): void {
+    if (this.listScrolling || !this.autoplayFeed || !this.pageVisible) {
+      return;
+    }
+    // 1. 当前播放目标仍清晰可见（≥35%）→ 继续播它不换台（迟滞防抖，杜绝两视频临界反复切换）
+    if (this.playingTid.length > 0) {
+      const curRatio: number = this.videoRatios.get(this.playingTid) ?? 0;
+      if (curRatio >= 0.35) {
+        return;
+      }
+    }
+    // 2. 挑选当前可见比例最高且 ≥50% 的视频
+    let bestTid: string = '';
+    let bestRatio: number = 0.5;
+    this.videoRatios.forEach((ratio: number, tid: string) => {
+      if (ratio >= bestRatio && tid.length > 0 && (this.videoRatios.get(tid) ?? 0) > 0) {
+        bestRatio = ratio;
+        bestTid = tid;
+      }
+    });
+    if (bestTid.length > 0) {
+      if (bestTid !== this.playingTid) {
+        this.videoMuted = true;
+        this.playingTid = bestTid;
+      }
+      return;
+    }
+    // 3. 无可播候选且原播放目标已几乎不可见（<20%）：暂停在最后一帧（不销毁不闪黑）
+    if (this.playingTid.length > 0) {
+      const curRatio: number = this.videoRatios.get(this.playingTid) ?? 0;
+      if (curRatio < 0.2) {
+        this.playingTid = '';
+      }
+    }
   }
 
   /** 静音开关触摸：标记按下态，避免点击穿透到卡片触发"打开帖子" */
@@ -440,20 +627,19 @@ export struct HomePage {
     }
   }
 
-  /** 滚动开始：暂停在播视频（滚动中反复起停体验差且费流量） */
+  /** 滚动开始：只标记滚动状态，不销毁也不清空正在播的视频（让视频自然播放/跟手移动，杜绝起停黑屏） */
   private onFeedScrollStart(): void {
     this.listScrolling = true;
-    if (this.playingTid.length > 0) {
-      this.playingTid = '';
+    if (this.idlePickTimer >= 0) {
+      clearTimeout(this.idlePickTimer);
+      this.idlePickTimer = -1;
     }
   }
 
-  /** 滚动停止：从当前可见视频帖中择一自动播放 */
+  /** 滚动停止：防抖 180ms 后从当前可见视频帖中挑最优目标播放（当前仍清晰可见则保持不换台） */
   private onFeedScrollStop(): void {
     this.listScrolling = false;
-    if (this.autoplayFeed && this.playingTid.length === 0 && this.visibleVideos.length > 0) {
-      this.startPlay(this.visibleVideos[0]);
-    }
+    this.scheduleIdlePick();
   }
 
   /**
@@ -475,7 +661,31 @@ export struct HomePage {
     return result;
   }
 
-  /** 未开赛/未来在前（升序），往期在后（降序） */
+  /** LoL 官方资讯流映射（标题去 [流言板] 前缀与冒号后空格，封面直用接口 250w 缩略图） */
+  private mapLolNews(items: LolNewsItem[]): FeedRow[] {
+    const result: FeedRow[] = [];
+    for (const n of items) {
+      const row: FeedRow = new FeedRow();
+      row.tid = n.tid;
+      let t: string = n.title;
+      if (t.indexOf('[流言板]') === 0) {
+        t = t.substring(5).trim();
+      }
+      row.title = t.replace(new RegExp('：\\s+', 'g'), '：');
+      row.tag = '英雄联盟';
+      row.time = n.publishTime.length >= 16 ? n.publishTime.substring(5, 16) : n.publishTime;
+      row.meta = `${n.replies} 回复`;
+      row.cover = n.img;
+      row.isVideo = n.isVideo;
+      row.replies = n.replies;
+      row.lights = n.lights;
+      row.officialCard = false;
+      result.push(row);
+    }
+    return result;
+  }
+
+  /** 未开赛/未来在前（升序），往期在后（升序） */
   private orderDays(raw: MatchDay[]): MatchDay[] {
     const now: Date = new Date();
     const y: number = now.getFullYear();
@@ -507,6 +717,7 @@ export struct HomePage {
     this.loadSeq = this.loadSeq + 1;
     const seq: number = this.loadSeq;
     const keepContent: boolean = animate && this.state === LoadState.Ready;
+    this.loadingMore = false;
     this.pageIndex = 0;
     this.cursor = '';
     this.hasMore = false;
@@ -514,9 +725,13 @@ export struct HomePage {
     this.officialSeen = new Set<string>();
     this.officialFallback = false;
     this.officialDryPages = 0;
-    // 内容重载：停止在播视频并清空可见集合，避免旧行残留播放
+    // 内容重载：停止在播视频并清空可见比例，避免旧行残留播放
     this.playingTid = '';
-    this.visibleVideos = [];
+    this.videoRatios.clear();
+    if (this.idlePickTimer >= 0) {
+      clearTimeout(this.idlePickTimer);
+      this.idlePickTimer = -1;
+    }
     if (!keepContent) {
       this.rows = [];
       this.ranks = [];
@@ -541,6 +756,13 @@ export struct HomePage {
       let newCursor: string = '';
       let newHasMore: boolean = false;
       let newPage: number = 0;
+      let newOfficialSeen: Set<string> | null = null;
+      let newOfficialFallback: boolean = false;
+      // 比赛条与主内容并行请求（旧实现串行等待，白白多耗一个 RTT）
+      let stripPromise: Promise<StripItem[]> = Promise.resolve([] as StripItem[]);
+      if (ch.matchLeague.length > 0) {
+        stripPromise = this.loadStrip(ch.matchLeague, ch.name).catch(() => [] as StripItem[]);
+      }
       if (ch.kind === ChannelKind.HOT) {
         newRanks = await HupuApi.getHotRanks();
       } else if (ch.kind === ChannelKind.SCHEDULE) {
@@ -554,16 +776,34 @@ export struct HomePage {
         newHasMore = ch.officialSources.length > 0 && ch.topicId > 0;
         // 首屏为资讯页，未消耗 PC 话题页，故页码从 0 起（上拉时从第 1 页开始捞）
         newPage = 0;
+      } else if (ch.id === 'lol') {
+        // 英雄联盟：官方电竞资讯流（带封面/视频标识），顶部 LoL 赛程条由 stripPromise 并行加载
+        const lp: LolNewsPage = await LolApi.getNews(1, '');
+        newRows = this.mapLolNews(lp.items);
+        newCursor = lp.cursor;
+        newHasMore = lp.hasMore;
+        newPage = 1;
       } else if (ch.kind === ChannelKind.TOPIC && ch.officialSources.length > 0) {
         // 纯官方频道：官方号发文 + PC 话题页第 1 页官方帖过滤
         // 上拉时继续翻 PC 话题页捞官方历史帖（见 loadMore），滑到底才停
         const off: OfficialFeed = await this.fetchOfficialRows(ch);
         newRows = off.rows;
+        newOfficialSeen = off.seen;
+        newOfficialFallback = off.fallback;
         newCursor = '';
         newHasMore = true;
         newPage = 1;
+      } else if (ch.kind === ChannelKind.SEARCH) {
+        // 关键词聚合频道（英超/评分/预测/选秀日等）：官方 search2 近期帖子流（带封面图、分页有效）
+        const kwText: string = ch.keyword.length > 0 ? ch.keyword : ch.name;
+        const rawItems: ThreadListItem[] = await HupuApi.searchThreads(kwText, 1);
+        const items: ThreadListItem[] = this.filterSearchItems(rawItems, kwText);
+        newRows = this.mapThreads(items, false);
+        newCursor = '';
+        newHasMore = rawItems.length >= 12;
+        newPage = 1;
       } else if (ch.kind === ChannelKind.TOPIC) {
-        // 话题频道：PC 站分页流（支持无限滚动）
+        // 专区/话题频道：PC 站分页流（支持无限滚动）
         const res: ThreadListPage = await HupuApi.getForumThreads(ch.topicId, 1);
         newRows = this.mapThreads(res.items, false);
         newCursor = '';
@@ -578,8 +818,7 @@ export struct HomePage {
       }
       if (ch.matchLeague.length > 0) {
         try {
-          // 比赛条最多展示 4 场
-          const all: StripItem[] = await this.loadStrip(ch.matchLeague, ch.name);
+          const all: StripItem[] = await stripPromise;
           newStrip = all.length > 4 ? all.slice(0, 4) : all;
         } catch (e) {
           newStrip = [];
@@ -587,6 +826,10 @@ export struct HomePage {
       }
       if (seq !== this.loadSeq) {
         return;
+      }
+      if (newOfficialSeen !== null) {
+        this.officialSeen = newOfficialSeen;
+        this.officialFallback = newOfficialFallback;
       }
       if (keepContent) {
         // 入场起始态：不可见 + 从切换反方向进入
@@ -637,6 +880,10 @@ export struct HomePage {
           // 缓存内容已在渲染：保持展示 + 提示"稍早内容"，不显示错误页
           this.staleTip = true;
           this.lastLoadedChannelId = ch.id;
+          // keepContent=true 时 contentAlpha 已被设为 0、enterOffsetX 已偏移，
+          // 网络失败后必须恢复可见性，否则内容永久透明
+          this.contentAlpha = 1;
+          this.enterOffsetX = 0;
         } else {
           this.state = LoadState.Error;
           this.contentAlpha = 1;
@@ -751,7 +998,7 @@ export struct HomePage {
     const feed: OfficialFeed = new OfficialFeed();
     const merged: ThreadListItem[] = [];
     const seen: Set<string> = new Set<string>();
-    this.officialSeen = seen;
+    feed.seen = seen;
 
     // 主源：频道配置的官方号发文，按本频道板块过滤
     if (ch.officialSources.length > 0) {
@@ -807,7 +1054,7 @@ export struct HomePage {
     // 回退：原始帖子流
     const raw: ThreadListPage = await HupuApi.getTopicThreads(ch.topicId, 1, '');
     feed.rows = this.mapThreads(raw.items, false);
-    this.officialFallback = true;
+    feed.fallback = true;
     return feed;
   }
 
@@ -820,21 +1067,29 @@ export struct HomePage {
    * 注：PC 话题页按"最后回复时间"排序，官方帖分布不均，故不因单页无收获就停，
    * 需连续多页无收获才判定到底（避免过早截断历史内容）。
    */
-  private async loadMoreOfficial(ch: ChannelDef): Promise<void> {
+  private async loadMoreOfficial(ch: ChannelDef, startPage: number, initialSeen: Set<string>,
+    startDryPages: number): Promise<OfficialPage> {
     const MAX_PAGE: number = 30;
     const DRY_LIMIT: number = 2;
     // 单页命中率不均（搜索过滤后可能只有 2~5 条），内部连续翻页攒够 TARGET 条再返回，
     // 避免"上拉一次页面毫无变化"的体验
     const TARGET: number = 6;
     const MAX_ROUNDS: number = 4;
-    const fresh: FeedRow[] = [];
+    const result: OfficialPage = new OfficialPage();
+    const seen: Set<string> = new Set<string>();
+    initialSeen.forEach((tid: string) => {
+      seen.add(tid);
+    });
+    result.seen = seen;
+    result.pageIndex = startPage;
+    result.dryPages = startDryPages;
     for (let round: number = 0; round < MAX_ROUNDS; round++) {
-      if (this.pageIndex >= MAX_PAGE) {
-        this.hasMore = false;
+      if (result.pageIndex >= MAX_PAGE) {
+        result.hasMore = false;
         break;
       }
-      const page: number = this.pageIndex + 1;
-      this.pageIndex = page;
+      const page: number = result.pageIndex + 1;
+      result.pageIndex = page;
       let items: ThreadListItem[] = [];
       if (ch.historyKeyword.length > 0) {
         // 资讯频道：搜索官方标志词（带图），按 fid 过滤到本频道板块
@@ -846,7 +1101,7 @@ export struct HomePage {
             }
           }
         } catch (e) {
-          this.hasMore = false;
+          result.hasMore = false;
           break;
         }
       } else {
@@ -856,30 +1111,61 @@ export struct HomePage {
           items = res.items;
         } catch (e) {
           // 风控/网络异常：停止翻页（保留已加载内容），避免持续触发风控
-          this.hasMore = false;
+          result.hasMore = false;
           break;
         }
       }
       let hit: number = 0;
       for (const it of items) {
         // 双保险：搜索分支按 fid 过滤 + 官方号白名单；话题分支按白名单过滤
-        if (!OfficialAccounts.isOfficial(it.userName) || this.officialSeen.has(it.tid)) {
+        if (!OfficialAccounts.isOfficial(it.userName) || seen.has(it.tid)) {
           continue;
         }
-        this.officialSeen.add(it.tid);
-        fresh.push(this.mapOne(it));
+        seen.add(it.tid);
+        result.rows.push(this.mapOne(it));
         hit++;
       }
-      this.officialDryPages = hit > 0 ? 0 : this.officialDryPages + 1;
-      if (fresh.length >= TARGET || this.officialDryPages >= DRY_LIMIT) {
+      result.dryPages = hit > 0 ? 0 : result.dryPages + 1;
+      if (result.rows.length >= TARGET || result.dryPages >= DRY_LIMIT) {
         break;
+      }
+    }
+    if (result.dryPages >= DRY_LIMIT) {
+      result.hasMore = false;
+    }
+    return result;
+  }
+
+  /** 关键词聚合流过滤：优先保留标题含关键词的帖子，过滤高亮标签残留干扰 */
+  private filterSearchItems(items: ThreadListItem[], keyword: string): ThreadListItem[] {
+    if (keyword.length === 0) {
+      return items;
+    }
+    const hit: ThreadListItem[] = [];
+    for (const it of items) {
+      if (it.title.indexOf(keyword) >= 0) {
+        hit.push(it);
+      }
+    }
+    // 标题命中率过低（如分词拆开的词）时回退原列表，避免整页空白
+    return hit.length >= 4 ? hit : items;
+  }
+
+  /** 按 tid 去重合并到当前列表尾部 */
+  private appendRowsDedup(addition: FeedRow[]): void {
+    const seen: Set<string> = new Set<string>();
+    for (const r of this.rows) {
+      seen.add(r.tid);
+    }
+    const fresh: FeedRow[] = [];
+    for (const r of addition) {
+      if (r.tid.length === 0 || !seen.has(r.tid)) {
+        seen.add(r.tid);
+        fresh.push(r);
       }
     }
     if (fresh.length > 0) {
       this.rows = this.rows.concat(fresh);
-    }
-    if (this.officialDryPages >= DRY_LIMIT) {
-      this.hasMore = false;
     }
   }
 
@@ -898,23 +1184,41 @@ export struct HomePage {
     const ch: ChannelDef = ChannelCatalog.find(this.activeChannelId);
     const isRecommend: boolean = ch.kind === ChannelKind.RECOMMEND;
     const isTopic: boolean = ch.kind === ChannelKind.TOPIC;
+    const isSearch: boolean = ch.kind === ChannelKind.SEARCH;
     // 官方频道（含资讯类）：有官方号配置与板块才能捞历史
     const isOfficial: boolean = ch.officialSources.length > 0 && ch.topicId > 0 && !this.officialFallback;
-    // 热榜/赛程为固定榜单；其余无官方号也无话题分页的频道同样不可加载
+    // 热榜/赛程为固定榜单；其余无官方号也无分页的频道同样不可加载
+    const isLol: boolean = ch.id === 'lol';
     if (ch.kind === ChannelKind.HOT || ch.kind === ChannelKind.SCHEDULE
-      || (!isOfficial && !isTopic && !isRecommend)) {
+      || (!isOfficial && !isTopic && !isRecommend && !isSearch && !isLol)) {
       this.hasMore = false;
       return;
     }
     this.loadingMore = true;
     const seq: number = this.loadSeq;
     try {
-      if (isOfficial) {
-        // 纯官方频道（含资讯类）：翻 PC 资讯板块捞官方历史帖
-        await this.loadMoreOfficial(ch);
+      if (isLol) {
+        // 英雄联盟：按 nid 游标继续翻官方电竞资讯流
+        const lp: LolNewsPage = await LolApi.getNews(this.pageIndex + 1, this.cursor);
         if (seq !== this.loadSeq) {
           return;
         }
+        this.appendRowsDedup(this.mapLolNews(lp.items));
+        this.pageIndex = this.pageIndex + 1;
+        this.cursor = lp.cursor;
+        this.hasMore = lp.hasMore && this.pageIndex < 40;
+      } else if (isOfficial) {
+        // 纯官方频道（含资讯类）：翻 PC 资讯板块捞官方历史帖
+        const result: OfficialPage = await this.loadMoreOfficial(ch, this.pageIndex, this.officialSeen,
+          this.officialDryPages);
+        if (seq !== this.loadSeq) {
+          return;
+        }
+        this.rows = this.rows.concat(result.rows);
+        this.pageIndex = result.pageIndex;
+        this.officialSeen = result.seen;
+        this.officialDryPages = result.dryPages;
+        this.hasMore = result.hasMore;
       } else if (isRecommend) {
         const res: ThreadListPage = await HupuApi.getWalkingStreet(this.pageIndex + 1, this.cursor);
         if (seq !== this.loadSeq) {
@@ -924,8 +1228,19 @@ export struct HomePage {
         this.pageIndex = this.pageIndex + 1;
         this.cursor = res.cursor;
         this.hasMore = res.hasMore;
+      } else if (isSearch) {
+        const kwText: string = ch.keyword.length > 0 ? ch.keyword : ch.name;
+        const rawItems: ThreadListItem[] = await HupuApi.searchThreads(kwText, this.pageIndex + 1);
+        if (seq !== this.loadSeq) {
+          return;
+        }
+        const items: ThreadListItem[] = this.filterSearchItems(rawItems, kwText);
+        const beforeCount: number = this.rows.length;
+        this.appendRowsDedup(this.mapThreads(items, false));
+        this.pageIndex = this.pageIndex + 1;
+        this.hasMore = rawItems.length >= 12 && this.pageIndex < 35 && this.rows.length > beforeCount;
       } else {
-        // 普通话题频道：PC 站分页（第 N 页 = /{topicId}-{N}）
+        // 专区/话题频道：PC 站分页（第 N 页 = /{topicId}-{N}）
         const res: ThreadListPage = await HupuApi.getForumThreads(ch.topicId, this.pageIndex + 1);
         if (seq !== this.loadSeq) {
           return;
@@ -935,13 +1250,48 @@ export struct HomePage {
         this.hasMore = res.hasMore;
       }
     } catch (e) {
+    } finally {
+      if (seq === this.loadSeq) {
+        this.loadingMore = false;
+      }
     }
-    this.loadingMore = false;
   }
 
   /** 加载频道比赛条：篮球（NBA/CBA）取最相关比赛日；足球取最相关比赛日 */
   private async loadStrip(league: string, channelName: string): Promise<StripItem[]> {
     const result: StripItem[] = [];
+    if (league === 'lol') {
+      const d: LolScheduleData = await LolApi.getSchedule('lol');
+      const list: LolScheduleMatch[] = LolApi.pickStripMatches(d.days);
+      for (const m of list) {
+        const s: StripItem = new StripItem();
+        s.matchId = m.matchId;
+        s.title = m.matchIntroduction;
+        s.homeName = m.homeName;
+        s.awayName = m.awayName;
+        s.homeLogo = m.homeLogo;
+        s.awayLogo = m.awayLogo;
+        s.homeScore = m.homeScore;
+        s.awayScore = m.awayScore;
+        s.homeTeamId = m.homeTeamId;
+        s.awayTeamId = m.awayTeamId;
+        s.stage = m.matchName.length > 0 ? m.matchName : m.matchIntroduction;
+        s.leagueName = channelName;
+        s.league = 'lol';
+        s.done = LolApi.isDoneStatus(m.matchStatus, m.matchStatusDesc);
+        s.live = LolApi.isLiveStatus(m.matchStatus, m.matchStatusDesc);
+        s.status = m.matchStatus;
+        s.statusDesc = m.matchStatusDesc;
+        s.timeText = m.matchStatusDesc.length > 0 && s.live ? m.matchStatusDesc : m.timeText;
+        s.pv = m.scoreCountText;
+        s.outBizType = m.outBizType;
+        s.outBizNo = m.outBizNo;
+        s.scoreCountText = m.scoreCountText;
+        s.intro = m.matchIntroduction;
+        result.push(s);
+      }
+      return result;
+    }
     if (league === 'soccer') {
       const list: SoccerMatchItem[] = await SoccerApi.getRelevantMatches();
       for (const m of list) {
@@ -958,6 +1308,10 @@ export struct HomePage {
         s.leagueName = channelName;
         s.league = 'soccer';
         s.done = m.statusId === 4 || m.statusTxt.indexOf('结束') >= 0;
+        s.live = !s.done && (m.statusId === 2 || m.statusId === 3 || m.statusTxt.indexOf('进行') >= 0 ||
+          m.statusTxt.indexOf('上半场') >= 0 || m.statusTxt.indexOf('下半场') >= 0 || m.statusTxt.indexOf('中场') >= 0);
+        s.status = s.done ? 'COMPLETED' : (s.live ? 'INPROGRESS' : 'NOTSTARTED');
+        s.statusDesc = m.statusTxt;
         s.timeText = m.timeText;
         s.pv = m.pv;
         result.push(s);
@@ -985,6 +1339,9 @@ export struct HomePage {
       s.leagueName = league === 'cba' ? 'CBA' : 'NBA';
       s.league = league;
       s.done = m.status === 'COMPLETED';
+      s.live = m.status === 'INPROGRESS' || m.status === 'STARTED';
+      s.status = m.status;
+      s.statusDesc = m.statusDesc;
       s.timeText = m.statusDesc.length > 0
         ? m.statusDesc
         : (m.matchTime.length >= 16 ? m.matchTime.substring(11, 16) : '');
@@ -1022,12 +1379,33 @@ export struct HomePage {
     return future !== null ? future : past;
   }
 
-  /** 点击比赛条：篮球已完赛 → 球员评分页；足球已完赛 → 战报页 */
+  /** 点击比赛条：任何状态都可进入详情（进行中看实时评分，已结束看球员评分） */
   private openStrip(s: StripItem): void {
-    if (!s.done) {
+    if (s.matchId.length === 0) {
       return;
     }
-    const param: string = `${s.matchId}||${s.homeTeamId}||${s.awayTeamId}||${s.homeName}||${s.awayName}||${s.homeScore}||${s.awayScore}||${s.homeLogo}||${s.awayLogo}||${s.stage}||${s.leagueName}`;
+    const status: string = s.status !== undefined ? s.status : '';
+    const desc: string = s.statusDesc !== undefined ? s.statusDesc : s.timeText;
+    const param: string = `${s.matchId}||${s.homeTeamId}||${s.awayTeamId}||${s.homeName}||${s.awayName}||${s.homeScore}||${s.awayScore}||${s.homeLogo}||${s.awayLogo}||${s.stage}||${s.leagueName}||${status}||${desc}`;
+    if (s.league === 'lol') {
+      const p: LolMatchNavPayload = new LolMatchNavPayload();
+      p.matchId = s.matchId;
+      p.outBizType = s.outBizType ?? '';
+      p.outBizNo = s.outBizNo ?? '';
+      p.homeName = s.homeName;
+      p.awayName = s.awayName;
+      p.homeLogo = s.homeLogo;
+      p.awayLogo = s.awayLogo;
+      p.homeScore = s.homeScore;
+      p.awayScore = s.awayScore;
+      p.intro = (s.intro ?? '').length > 0 ? (s.intro ?? '') : s.title;
+      p.stageShort = s.stage;
+      p.status = status;
+      p.statusDesc = desc;
+      p.scoreCountText = s.scoreCountText ?? '';
+      this.pageStack.pushPathByName(RouteName.LOL_MATCH_SCORE, JSON.stringify(p));
+      return;
+    }
     if (s.league === 'soccer') {
       this.pageStack.pushPathByName(RouteName.MATCH_REPORT, param);
       return;
@@ -1118,8 +1496,9 @@ export struct HomePage {
         }
       }
       if (this.panState === 2) {
-        // 1:1 跟手位移，满幅 ±56vp
-        let off: number = dx;
+        // px → vp 转换：windowX 是 px，enterOffsetX 用于 .translate（vp 域）
+        // 高密度屏幕上 px 位移远大于 vp，不转换会导致跟手速度失真（手指移动一点内容飞很远）
+        let off: number = this.getUIContext().px2vp(dx);
         if (off > 56) {
           off = 56;
         }
@@ -1134,6 +1513,16 @@ export struct HomePage {
       if (curPan !== 2) {
         return;
       }
+      // Cancel（被系统中断）只做弹性回位，不触发频道切换
+      if (e.type === TouchType.Cancel) {
+        if (this.enterOffsetX !== 0 || this.contentAlpha !== 1) {
+          this.getUIContext().animateTo({ duration: 160, curve: Curve.FastOutSlowIn }, () => {
+            this.contentAlpha = 1;
+            this.enterOffsetX = 0;
+          });
+        }
+        return;
+      }
       const dx: number = this.swipeLastX - this.swipeStartX;
       const dy: number = this.swipeLastY - this.swipeStartY;
       const absX: number = dx < 0 ? -dx : dx;
@@ -1141,24 +1530,22 @@ export struct HomePage {
       let switched: boolean = false;
       if (absX >= this.swipeThresholdPx && absX > absY) {
         const idx: number = this.indexOfChannel(this.activeChannelId);
-        if (idx >= 0) {
+        const targetIdx: number = dx < 0 ? idx + 1 : idx - 1;
+        if (idx >= 0 && targetIdx >= 0 && targetIdx < this.channels.length) {
           // 立即播放旧内容滑出动画（不等网络），方向与手势一致
           const dir: number = dx < 0 ? -1 : 1;
           this.getUIContext().animateTo({ duration: 140, curve: Curve.EaseOut }, () => {
             this.contentAlpha = 0;
             this.enterOffsetX = 48 * dir;
           });
-          if (dx < 0) {
-            this.switchToIndex(idx + 1);
-          } else {
-            this.switchToIndex(idx - 1);
-          }
+          this.switchToIndex(targetIdx);
           switched = true;
         }
       }
-      if (!switched && this.enterOffsetX !== 0) {
+      if (!switched && (this.enterOffsetX !== 0 || this.contentAlpha !== 1)) {
         // 未达标：弹性回位
         this.getUIContext().animateTo({ duration: 160, curve: Curve.FastOutSlowIn }, () => {
+          this.contentAlpha = 1;
           this.enterOffsetX = 0;
         });
       }
@@ -1313,18 +1700,23 @@ export struct HomePage {
         .justifyContent(FlexAlign.End)
 
         Column({ space: 2 }) {
-          if (s.done) {
+          if (s.done || (s.live && s.homeScore.length > 0 && s.awayScore.length > 0)) {
             Text(`${s.homeScore} - ${s.awayScore}`)
               .fontSize(20)
               .fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.text_primary'))
+              .fontColor(s.live ? $r('app.color.brand_primary') : $r('app.color.text_primary'))
           } else {
             Text(s.timeText.length > 0 ? s.timeText : '未开始')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.text_secondary'))
           }
-          if (s.done && s.pv.length > 0) {
+          if (s.live) {
+            Text(s.statusDesc.length > 0 ? s.statusDesc : (s.timeText.length > 0 ? s.timeText : '进行中'))
+              .fontSize(10)
+              .fontColor($r('app.color.brand_primary'))
+              .maxLines(1)
+          } else if (s.done && s.pv.length > 0) {
             Text(s.pv)
               .fontSize(10)
               .fontColor($r('app.color.score_blue'))
@@ -1333,6 +1725,11 @@ export struct HomePage {
             Text('球员评分 ›')
               .fontSize(10)
               .fontColor($r('app.color.score_blue'))
+          } else if (!s.done && s.league !== 'soccer') {
+            Text(s.timeText.length > 0 ? '查看详情 ›' : '未开始')
+              .fontSize(10)
+              .fontColor($r('app.color.text_tertiary'))
+              .maxLines(1)
           }
         }
         .width(116)
@@ -1365,11 +1762,77 @@ export struct HomePage {
 
   @Builder
   FeedCard(row: FeedRow) {
-    if (row.officialCard) {
+    if (this.activeChannelId === 'lol') {
+      this.LolNewsCard(row)
+    } else if (row.officialCard) {
       this.OfficialFeedCard(row)
     } else {
       this.CompactFeedCard(row)
     }
+  }
+
+  /** 英雄联盟官方资讯卡（对齐官方图2：左侧 2 行标题+底部 N 回复 / M 亮回复，右侧封面图+视频 ▶ 角标） */
+  @Builder
+  LolNewsCard(row: FeedRow) {
+    Row({ space: 12 }) {
+      Column() {
+        Text(row.title)
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .lineHeight(23)
+          .fontColor($r('app.color.text_primary'))
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+
+        Row({ space: 14 }) {
+          Text(`${row.replies} 回复`)
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+          if (row.lights > 0) {
+            Text(`${row.lights} 亮回复`)
+              .fontSize(12)
+              .fontColor($r('app.color.text_secondary'))
+          }
+        }
+        .width('100%')
+      }
+      .layoutWeight(1)
+      .height(80)
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(HorizontalAlign.Start)
+
+      if (row.cover.length > 0) {
+        Stack({ alignContent: Alignment.Center }) {
+          ImageKnifeComponent({
+            imageKnifeOption: {
+              loadSrc: row.cover,
+              objectFit: ImageFit.Cover,
+              border: { radius: 6 }
+            }
+          })
+            .width(120)
+            .height(80)
+
+          if (row.isVideo) {
+            Text('▶')
+              .fontSize(12)
+              .fontColor(Color.White)
+              .width(30)
+              .height(30)
+              .textAlign(TextAlign.Center)
+              .lineHeight(30)
+              .backgroundColor('#73000000')
+              .borderRadius(15)
+          }
+        }
+        .width(120)
+        .height(80)
+      }
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+    .padding({ top: 12, bottom: 12 })
   }
 
   @Builder
@@ -1504,34 +1967,36 @@ export struct HomePage {
   }
 
   /**
-   * 视频区：成为播放目标时渲染 Video 自动播放（静音循环），否则显示封面 + 播放按钮。
-   * 同一时刻只存在一个 Video 实例，滚动性能可控。
+   * 视频区：Video 播放器层常驻不随滚动销毁（暂停保留最后一帧、续播不重载）；
+   * 非当前播放目标时仅叠加轻量播放按钮与时长角标，画面平滑过渡不闪黑。
    */
   @Builder
   VideoBlock(row: FeedRow) {
     Stack({ alignContent: Alignment.BottomEnd }) {
       Stack({ alignContent: Alignment.Center }) {
-        if (this.playingTid === row.tid) {
-          // Cover 铺满容器：竖屏视频裁切显示中段，消除黑边。
-          // controls(false)：去掉原生播放控件（暂停/进度/时间/全屏），对齐官方干净的播放画面
-          Video({ src: row.videoUrl })
-            .autoPlay(true)
-            .muted(this.videoMuted)
-            .loop(true)
-            .controls(false)
-            .objectFit(ImageFit.Cover)
-            .width('100%')
-            .height(this.mediaHeight(row))
-        } else {
-          ImageKnifeComponent({
-            imageKnifeOption: {
-              loadSrc: thumbUrl(row.cover, 640),
-              objectFit: ImageFit.Cover
-            }
-          })
-            .width('100%')
-            .height(this.mediaHeight(row))
+        // 常驻底图封面：无论播放器处于何种状态，底下都有封面兜底，物理上杜绝黑底露出
+        ImageKnifeComponent({
+          imageKnifeOption: {
+            loadSrc: thumbUrl(row.cover, 640),
+            objectFit: ImageFit.Cover
+          }
+        })
+          .width('100%')
+          .height(this.mediaHeight(row))
 
+        // 有有效播放地址即挂载常驻播放层（未成为播放目标时保持未挂载 Video 或仅暂停，一旦播过即常驻）
+        if (row.videoUrl.length > 0) {
+          FeedVideoLayer({
+            src: row.videoUrl,
+            active: this.playingTid === row.tid && this.pageVisible,
+            muted: this.videoMuted,
+            heightVp: this.mediaHeight(row),
+            coverUrl: row.cover
+          })
+        }
+
+        // 非当前播放目标时显示居中小播放按钮（点击手动起播该条，不进帖子）
+        if (this.playingTid !== row.tid) {
           Column() {
             Text('▶')
               .fontSize(16)
@@ -1552,7 +2017,6 @@ export struct HomePage {
             }
           })
           .onClick(() => {
-            // 自动播放关闭时，点封面播放按钮手动起播（不进帖子）
             if (row.videoUrl.length > 0) {
               this.startPlay(row.tid);
             }
@@ -1603,10 +2067,12 @@ export struct HomePage {
     .width('100%')
     .borderRadius(8)
     .clip(true)
-    .onVisibleAreaChange([0.0, 0.6], (isVisible: boolean, ratio: number) => {
+    .onVisibleAreaChange([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], (_isVisible: boolean, ratio: number) => {
       // 无有效播放地址（缓存阶段）不参与自动播放，避免加载过期链接黑屏
       if (row.videoUrl.length > 0) {
         this.onVideoAreaChange(row.tid, ratio);
+      } else {
+        this.videoRatios.delete(row.tid);
       }
     })
   }
@@ -1801,10 +2267,13 @@ export struct HomePage {
           Text(m.homeScore.length > 0 || m.awayScore.length > 0 ? `${m.homeScore} - ${m.awayScore}` : m.statusCn)
             .fontSize(16)
             .fontWeight(FontWeight.Bold)
-            .fontColor(m.homeScore.length > 0 ? $r('app.color.text_primary') : $r('app.color.text_secondary'))
-          Text(m.homeScore.length > 0 ? m.statusCn : (m.statusDesc.length > 0 ? m.statusDesc : (m.matchTime.length >= 16 ? m.matchTime.substring(11, 16) : '')))
+            .fontColor(this.matchIsLive(m) ? $r('app.color.brand_primary')
+              : (m.homeScore.length > 0 ? $r('app.color.text_primary') : $r('app.color.text_secondary')))
+          Text(m.homeScore.length > 0
+            ? (m.statusDesc.length > 0 ? m.statusDesc : m.statusCn)
+            : (m.statusDesc.length > 0 ? m.statusDesc : (m.matchTime.length >= 16 ? m.matchTime.substring(11, 16) : '')))
             .fontSize(10)
-            .fontColor($r('app.color.text_tertiary'))
+            .fontColor(this.matchIsLive(m) ? $r('app.color.brand_primary') : $r('app.color.text_tertiary'))
             .maxLines(1)
         }
         .width(112)
@@ -1835,10 +2304,18 @@ export struct HomePage {
           .fontSize(10)
           .fontColor($r('app.color.text_tertiary'))
         Blank()
-        if (m.status === 'COMPLETED') {
+        if (this.matchIsLive(m)) {
+          Text('实时评分 ›')
+            .fontSize(10)
+            .fontColor($r('app.color.brand_primary'))
+        } else if (m.status === 'COMPLETED') {
           Text('球员评分 ›')
             .fontSize(10)
             .fontColor($r('app.color.brand_primary'))
+        } else {
+          Text('比赛详情 ›')
+            .fontSize(10)
+            .fontColor($r('app.color.text_tertiary'))
         }
       }
       .width('100%')
@@ -1846,11 +2323,18 @@ export struct HomePage {
     .width('100%')
     .padding({ top: 12, bottom: 12 })
     .onClick(() => {
-      if (m.status === 'COMPLETED') {
-        const p: string = `${m.matchId}||${m.homeTeamId}||${m.awayTeamId}||${m.homeName}||${m.awayName}||${m.homeScore}||${m.awayScore}||${m.homeLogo}||${m.awayLogo}||${m.stage}||NBA`;
-        this.pageStack.pushPathByName(RouteName.MATCH_SCORE, p);
+      if (m.matchId.length === 0) {
+        return;
       }
+      const leagueTitle: string = this.activeLeague === 'cba' ? 'CBA' : 'NBA';
+      const p: string = `${m.matchId}||${m.homeTeamId}||${m.awayTeamId}||${m.homeName}||${m.awayName}||${m.homeScore}||${m.awayScore}||${m.homeLogo}||${m.awayLogo}||${m.stage}||${leagueTitle}||${m.status}||${m.statusDesc}`;
+      this.pageStack.pushPathByName(RouteName.MATCH_SCORE, p);
     })
+  }
+
+  /** 比赛是否进行中 */
+  private matchIsLive(m: MatchItem): boolean {
+    return m.status === 'INPROGRESS' || m.status === 'STARTED';
   }
 
   @Builder
@@ -1978,10 +2462,10 @@ export struct HomePage {
                     Text('查看近期全部热门比赛')
                       .fontSize(14)
                       .fontWeight(FontWeight.Medium)
-                      .fontColor($r('app.color.text_primary'))
+                      .fontColor(this.activeLeague === 'lol' ? $r('app.color.brand_primary') : $r('app.color.text_primary'))
                     Text('›')
                       .fontSize(16)
-                      .fontColor($r('app.color.text_tertiary'))
+                      .fontColor(this.activeLeague === 'lol' ? $r('app.color.brand_primary') : $r('app.color.text_tertiary'))
                   }
                   .width('100%')
                   .height(46)
@@ -1996,6 +2480,10 @@ export struct HomePage {
                     this.itemTouchMove(e);
                   } else if (e.type === TouchType.Up) {
                     if (this.isValidTap()) {
+                      if (this.activeLeague === 'lol') {
+                        this.pageStack.pushPathByName(RouteName.LOL_SCHEDULE, '英雄联盟赛事');
+                        return;
+                      }
                       const name: string = ChannelCatalog.find(this.activeChannelId).name;
                       this.pageStack.pushPathByName(RouteName.MATCH_LIST, `${this.activeLeague}||${name}`);
                     }
@@ -2023,7 +2511,7 @@ export struct HomePage {
                   }
                 })
               }
-            }, (row: FeedRow, idx: number) => `${row.tid}_${idx}`)
+            }, (row: FeedRow, idx: number) => row.tid.length > 0 ? row.tid : `row_idx_${idx}`)
             ListItem() {
               this.Footer(this.footerText())
             }
@@ -2138,5 +2626,15 @@ export struct HomePage {
     .width('100%')
     .height('100%')
     .backgroundColor($r('app.color.bg_page'))
+    .onVisibleAreaChange([0.0, 0.5, 1.0], (isVisible: boolean, ratio: number) => {
+      // 首页被详情页/其它 Tab 覆盖时暂停解码，重新露出后从原进度续播（不重建 Video，无黑屏闪烁）
+      const vis: boolean = isVisible && ratio >= 0.5;
+      if (vis !== this.pageVisible) {
+        this.pageVisible = vis;
+        if (vis) {
+          this.scheduleIdlePick();
+        }
+      }
+    })
   }
 }

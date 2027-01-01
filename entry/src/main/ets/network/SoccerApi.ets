@@ -163,8 +163,12 @@ export class SoccerApi {
         item.awayScore = m.away_score === undefined || m.away_score === null ? '' : `${m.away_score}`;
         item.stage = m.title ?? '';
         const isDone: boolean = (m.status?.id ?? 0) === 4;
-        item.status = isDone ? 'COMPLETED' : 'NOTSTARTED';
-        item.statusCn = m.status?.txt ?? '';
+        const txt: string = m.status?.txt ?? '';
+        const isLive: boolean = !isDone && ((m.status?.id ?? 0) === 2 || (m.status?.id ?? 0) === 3 ||
+          txt.indexOf('进行') >= 0 || txt.indexOf('上半场') >= 0 || txt.indexOf('下半场') >= 0 || txt.indexOf('中场') >= 0);
+        item.status = isDone ? 'COMPLETED' : (isLive ? 'INPROGRESS' : 'NOTSTARTED');
+        item.statusCn = txt;
+        item.statusDesc = txt;
         item.scorePv = m.pv ?? '';
         item.matchTime = SoccerApi.hhmm(m.begin_time ?? 0);
         day.matches.push(item);

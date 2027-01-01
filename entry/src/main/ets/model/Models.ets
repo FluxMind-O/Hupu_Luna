@@ -63,6 +63,10 @@ export class ThreadDetail {
   hits: number = 0;
   replies: number = 0;
   lights: number = 0;
+  /** 分享数（m 站详情接口提供，PC 站详情缺省时由底栏单独补齐） */
+  shareCount: number = 0;
+  /** 收藏数（接口未直接提供，默认 0，收藏操作时本地叠加） */
+  favCount: number = 0;
   /** 是否视频帖（仅 PC 站详情页提供；m 站 API 无此字段） */
   hasVideo: boolean = false;
   /** 视频直连播放地址（PC 站 video 字段，带时效 auth_key） */
@@ -74,6 +78,17 @@ export class ThreadDetail {
   videoHeight: number = 0;
 }
 
+/** 回复富文本分段：kind 0=文字 / 1=内联表情（小图） */
+export class ReplyTextSeg {
+  kind: number = 0;
+  text: string = '';
+  url: string = '';
+  /** 本地内置官方表情 rawfile 路径（非空时优先本地渲染，零网络秒显） */
+  rawfile: string = '';
+  /** 内联表情显示尺寸（vp） */
+  iconSize: number = 24;
+}
+
 /** 回复（楼层） */
 export class ReplyItem {
   pid: string = '';
@@ -82,7 +97,20 @@ export class ReplyItem {
   userName: string = '';
   userHeader: string = '';
   content: string = '';
+  /** 富文本分段（文字 + 内联官方表情，按原文位置穿插） */
+  richSegs: ReplyTextSeg[] = [];
+  /** 父回复引用（本回复回复了另一条回复时展示灰色引用框） */
+  quoteUserName: string = '';
+  quoteContent: string = '';
+  quotePid: string = '';
+  /** 本次会话内本地已点亮标记（防重复点击） */
+  litLocal: boolean = false;
+  /** 普通大图（排除内联表情包后的大图列表，排在文字下方展示） */
   contentImages: string[] = [];
+  /** 楼层视频地址（PC 回复 video 字段） */
+  video: string = '';
+  /** 楼层视频封面 */
+  videoCover: string = '';
   light: number = 0;
   replyCount: number = 0;
   createDt: string = '';
@@ -141,6 +169,44 @@ export class NbaNewsItem {
   publishTime: string = '';
 }
 
+/** 榜单/排行通用行（球队与球员榜共用 UI 字段） */
+export class RankRow {
+  rank: number = 0;
+  id: string = '';
+  name: string = '';
+  /** 头像/队标 */
+  logo: string = '';
+  /** 右侧主数值（如 36.5 / 118.8） */
+  value: string = '';
+  /** 次级信息（球队名 / 场均分板助等） */
+  sub: string = '';
+  /** 附加文本（战绩 / 胜率 / 近况等） */
+  extra: string = '';
+  /** 榜单点击目标：球队或球员 */
+  isPlayer: boolean = false;
+  /** 右侧展示的多个列（球队战绩用：胜-负 / 胜率 / 近况） */
+  col1: string = '';
+  col2: string = '';
+  col3: string = '';
+}
+
+/** 榜单分组（球队榜的东部/西部/分区等） */
+export class RankSection {
+  key: string = '';
+  title: string = '';
+  /** 是否为球队战绩表格（多列），否则为单值统计 */
+  isStanding: boolean = false;
+  rows: RankRow[] = [];
+}
+
+/** 榜单分类项（左侧导航） */
+export class RankCategory {
+  key: string = '';
+  name: string = '';
+  /** 是否需要拉取接口（false 表示本地已带数据的分组） */
+  remote: boolean = false;
+}
+
 /** 比赛条目 */
 export class MatchItem {
   matchId: string = '';
@@ -169,6 +235,14 @@ export class ShootZone {
   fgp: string = '';
   level: number = 0;
   color: string = '';
+}
+
+/** 投篮热图返回（含更新时间、赛季与可选阶段列表） */
+export class ShootHotMapData {
+  zones: ShootZone[] = [];
+  lastUpdate: string = '';
+  season: string = '';
+  stageTypes: string[] = [];
 }
 
 /** 荣誉明细 */
@@ -215,6 +289,7 @@ export class PlayerStatItem {
   cnName: string = '';
   quota: string = '';
   rank: number = 0;
+  url: string = '';
   leagueAvg: string = '';
   leagueMax: string = '';
 }
@@ -226,12 +301,22 @@ export class PlayerStageStats {
   items: PlayerStatItem[] = [];
 }
 
+/** 球员数据区块（基础数据/进阶数据/生涯最高/生涯总数等，按阶段索引数据） */
+export class PlayerStatSection {
+  key: string = '';
+  title: string = '';
+  /** 排名前缀：赛季维度“联盟第”，生涯总数“历史第”，生涯最高无排名 */
+  rankPrefix: string = '联盟第';
+  stages: PlayerStageStats[] = [];
+  encyclTitle: string = '';
+  encyclTid: string = '';
+}
+
 /** 球员赛季数据（playerSeasonStats） */
 export class PlayerSeasonData {
   season: string = '';
   anchorStage: string = '';
-  basicStages: PlayerStageStats[] = [];
-  advancedStages: PlayerStageStats[] = [];
+  sections: PlayerStatSection[] = [];
 }
 
 /** 球员评分行（teamMatchRosterScoreStats） */
@@ -277,7 +362,7 @@ export class ScoreBucket {
   count: number = 0;
 }
 
-/** 球员评分详情（basketball-player-score SSR） */
+/** 球员评分详情 */
 export class PlayerScoreDetail {
   playerName: string = '';
   alias: string = '';
@@ -299,11 +384,55 @@ export class PlayerScoreDetail {
   scoreAvg: number = 0;
   scoreCount: number = 0;
   buckets: ScoreBucket[] = [];
-  /** 亮回复列表（SSR hotComment，可能多条；无法获取时为空） */
+  /** 降级亮回复（仅旧接口无数据时使用） */
   comments: PlayerScoreComment[] = [];
+  /** 新评分体系（basketball_item）主体编号，非空表示已接入官方完整分布与评论流 */
+  subjectNo: string = '';
+  hasSubject: boolean = false;
+  /** 球队主题色（#RRGGBB）与 logo */
+  bgColor: string = '';
+  teamLogo: string = '';
+  /** 数据摘要（如 32分4板5助…） */
+  desc: string = '';
+  /** 顶部比赛信息 */
+  homeTeamName: string = '';
+  awayTeamName: string = '';
+  homeScore: string = '';
+  awayScore: string = '';
+  homeLogo: string = '';
+  awayLogo: string = '';
+  matchDateText: string = '';
 }
 
-/** 球员评分亮回复（latestCommentList / roster comment，官方同套 DTO） */
+/** 比赛下某个球员的官方评分主体（basketball_item 节点摘要） */
+export class PlayerScoreSubject {
+  playerId: string = '';
+  itemNo: string = '';
+  scoreAvg: number = 0;
+  scorePersonCount: number = 0;
+  buckets: ScoreBucket[] = [];
+  bgColor: string = '';
+  teamLogo: string = '';
+  photo: string = '';
+  name: string = '';
+  mins: string = '';
+  pts: string = '';
+  reb: string = '';
+  asts: string = '';
+  stl: string = '';
+  blk: string = '';
+  plusMinus: string = '';
+  desc: string = '';
+  homeTeamName: string = '';
+  awayTeamName: string = '';
+  homeScore: string = '';
+  awayScore: string = '';
+  homeLogo: string = '';
+  awayLogo: string = '';
+  matchDateText: string = '';
+}
+
+/** 球员评分评论（含星级、头像、点亮数、属地、楼中楼） */
 export class PlayerScoreComment {
   commentId: string = '';
   userId: string = '';
@@ -315,16 +444,28 @@ export class PlayerScoreComment {
   timeText: string = '';
   location: string = '';
   lightCount: number = 0;
+  publishTimeMs: number = 0;
   /** 楼中楼引用（parentCommentCanSee 时展示） */
   replyToUser: string = '';
   replyToContent: string = '';
+  /** 评论附图 URL */
+  images: string[] = [];
+  /** 内嵌楼中楼回复 */
+  subComments: PlayerScoreComment[] = [];
+  subCommentCount: number = 0;
+  subHasMore: boolean = false;
+  /** 楼中楼是否正在加载（UI 状态） */
+  subLoading: boolean = false;
 }
 
-/** 球员评分评论分页（latestCommentList 响应） */
+/** 球员评分评论分页 */
 export class PlayerCommentPage {
   list: PlayerScoreComment[] = [];
   /** 下一页游标（publishTime，空 = 没有更多） */
   cursor: string = '';
+  hasMore: boolean = false;
+  /** 评论总数（全部回复页签显示） */
+  commentCount: number = 0;
 }
 
 /** 直播平台入口（虎扑 matchTvList，如咪咕视频，pay=false 即免费） */
@@ -419,7 +560,10 @@ export class SubReplyItem {
   userName: string = '';
   userHeader: string = '';
   content: string = '';
+  richSegs: ReplyTextSeg[] = [];
   contentImages: string[] = [];
+  video: string = '';
+  videoCover: string = '';
   light: number = 0;
   createDt: string = '';
   isLz: boolean = false;

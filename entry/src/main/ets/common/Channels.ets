@@ -1,21 +1,17 @@
 /**
- * 首页频道目录
- * kind: hot=热榜 / recommend=推荐(walkingStreet) / nba=NBA资讯 / schedule=赛程比分 / topic=分区帖子流
- * matchLeague: 该频道顶部嵌入的比赛条数据源（''=不显示） / 'nba' / 'cba' / 'soccer'
- * newsSource: 官方资讯源（''=无，走帖子流）；非空时该频道展示官方资讯而非个人帖子
- *   —— m 站仅提供 nba / cba / soccer 三个官方资讯页，其余话题无资讯源
- * officialSources: 该频道的官方号 puid 列表（逗号分隔）。
- *   官方号主页 `m.hupu.com/user/{puid}` 一次返回 20 条跨板块发文，
- *   按 topicId 过滤即得到本频道官方帖——这是官方内容的主数据源
- *   （话题帖子流官方帖稀疏且分页失效，仅作补充）。
- *   为空表示不做官方过滤（社区属性话题，个人发帖即内容常态）。
+ * 首页频道目录（对齐虎扑官方首页频道栏，不含「AI工坊」）。
  *
- * 上拉加载历史：`topicId`（配合 officialSources 过滤）决定历史捞取来源，
- *   均走 PC 话题页分页 `bbs.hupu.com/{topicId}-{N}`：
- *   - 资讯类频道（newsSource 非空）首屏为官方资讯页（固定 30+ 条），
- *     上拉时用 topicId 对应的**资讯板块**捞官方历史（实测单板块 6~8 页即有 300+ 条）；
- *   - 注意资讯板块 ≠ 讨论区：国际足球用 482（国际足球资讯）而非 184（足球话题区，
- *     用户讨论为主，官方帖 6 页仅 1 条）；中国篮球用 173（CBA专区）；NBA 用 502（篮球资讯）。
+ * kind 数据链路（均已实测验证）：
+ * - hot：热榜榜单（m.hupu.com/hot）
+ * - recommend：官方推荐流（walkingStreet，官方大卡 + 视频）
+ * - nba：NBA 官方资讯流 + 赛程比分条（newsSource='nba'）
+ * - news：由 newsSource 指定的官方资讯流（nba / cba / soccer）+ 历史分页
+ * - topic：专区帖子流（topicId 填专区 fid，走 PC 板块分页 bbs.hupu.com/{fid}，每页约 50 条，无限上拉）；
+ *   若 officialSources 非空则按官方号过滤（保留给纯官方资讯频道）
+ * - schedule：赛程比分列表
+ * - search：官方关键词聚合流（search2 type=posts 按关键词搜索近一周帖子，带封面图、page 分页有效，
+ *   标题含关键词过滤保证内容纯净）。适用于英超/西甲/意甲/法甲/德甲/欧冠/评分/预测/年度报告等
+ *   没有单一专区 fid 或官方按主题聚合的频道。
  */
 export class ChannelDef {
   id: string = '';
@@ -25,13 +21,9 @@ export class ChannelDef {
   matchLeague: string = '';
   newsSource: string = '';
   officialSources: string = '';
-  /**
-   * 历史加载用的搜索关键词（'' = 走 PC 话题页）。
-   * 资讯频道用此法是因为 **PC 话题页不提供图片**，而资讯页首屏有图，
-   * 两段展示不一致；`search2` 搜索结果带 `picture` 封面且分页有效，
-   * 配合 `topicId`（作为 fid 过滤）即可得到带图的官方资讯历史。
-   */
   historyKeyword: string = '';
+  /** kind='search' 时的搜索关键词（空则用频道 name） */
+  keyword: string = '';
 }
 
 export class ChannelKind {
@@ -40,91 +32,161 @@ export class ChannelKind {
   static readonly NBA: string = 'nba';
   static readonly SCHEDULE: string = 'schedule';
   static readonly TOPIC: string = 'topic';
+  static readonly SEARCH: string = 'search';
 }
 
 /** 官方资讯源白名单：误填其它值会被丢弃，避免错配到别的频道数据 */
 const NEWS_SOURCES: string[] = ['nba', 'cba', 'soccer'];
 
 function def(id: string, name: string, kind: string, topicId: number = 0, league: string = '',
-  news: string = '', officialSources: string = '', historyKeyword: string = ''): ChannelDef {
+  news: string = '', officialSources: string = '', historyKeyword: string = '',
+  keyword: string = ''): ChannelDef {
   const c: ChannelDef = new ChannelDef();
   c.id = id;
   c.name = name;
   c.kind = kind;
   c.topicId = topicId;
   c.matchLeague = league;
-  // 仅接受白名单内的资讯源：非法值一律忽略，回落帖子流（防参数错位静默显示错误内容）
   c.newsSource = NEWS_SOURCES.indexOf(news) >= 0 ? news : '';
   c.officialSources = officialSources;
   c.historyKeyword = historyKeyword;
+  c.keyword = keyword;
+  return c;
+}
+
+/** 专区帖子流快捷构造（topicId = 专区 fid，走 PC 专区全量分页流） */
+function zone(id: string, name: string, fid: number, league: string = ''): ChannelDef {
+  return def(id, name, ChannelKind.TOPIC, fid, league, '', '', '', '');
+}
+
+/** 关键词聚合频道快捷构造（官方 search2 搜索近一周帖子，带封面图与分页） */
+function kw(id: string, name: string, keyword: string = ''): ChannelDef {
+  const c: ChannelDef = def(id, name, ChannelKind.SEARCH, 0, '', '', '', '', keyword.length > 0 ? keyword : name);
   return c;
 }
 
 /**
- * 官方号 puid（2026-10-04 实测，含各号在本站的板块发文分布）
- * 虎扑体坛资讯     93956731  综合体育10/网球场4/乒乓球3/奥运会1/F1·1
- * 虎扑篮球资讯     56098302  篮球资讯5/湿乎乎5/CBA3
- * 虎扑篮球           25948   湿乎乎12
- * 虎扑足球资讯     83276249  国际足球资讯3
- * 虎扑足球            4168925  足球话题区13/中国足球6
- * 虎扑影视资讯     55150048  娱乐圈13/影视区7
- * 虎扑影视         18912543  娱乐圈9/影视区1
- * 虎扑数码资讯    112446935  数码综合讨论20
- * 虎扑汽车资讯    112474163  汽车区20
- * 虎扑装备小助手    96772422  运动装备20
- * 虎扑游戏         14513993  游戏区14
- * 虎扑游戏电竞资讯  94991862  王者荣耀16/无畏契约1
- * 虎扑电竞         17215809  无畏契约1
+ * 官方频道顺序（对应官方「全部频道」从上到下顺序，去掉「AI工坊」）：
+ * 热榜 / 推荐 / NBA / 国际足球 / 英雄联盟 / 年度报告 / 评分 / 中国篮球 / 综合体育 / 无畏契约 / 影视娱乐 /
+ * 恋爱 / 自制 / 中国足球 / 王者荣耀 / 汽车 / 乒乓球 / CS2 / 动漫 / 绝地求生 / 游戏 / 和平精英 / 预测 /
+ * 游戏中心 / 选秀日 / 主队资讯 / 英超 / 西甲 / 意甲 / 法甲 / 德甲 / 欧冠 / 装备 / 辩论大赛 / 三角洲行动 / 留洋球员
  */
+const OFFICIAL_DEFAULTS: string[] = [
+  'hot', 'recommend', 'nba',
+  'intl_football', 'lol',
+  'annual_report', 'score', 'cba',
+  'comprehensive', 'valorant', 'movie_ent',
+  'love', 'self_made', 'csl',
+  'honor', 'auto', 'pingpong',
+  'cs2', 'anime', 'pubg',
+  'game', 'peace_elite', 'predict',
+  'game_center', 'draft_day', 'team_news',
+  'epl', 'laliga', 'seriea',
+  'ligue1', 'bundesliga', 'ucl',
+  'gear', 'debate', 'delta_force',
+  'overseas'
+];
+
 const ALL_LIST: ChannelDef[] = [
   def('hot', '热榜', ChannelKind.HOT),
   def('recommend', '推荐', ChannelKind.RECOMMEND),
-  // 资讯频道：首屏走 newsSource 资讯页（有图），
-  // 上拉历史走 searchThreads(historyKeyword) + fid(=topicId) 过滤（带图，与首屏一致）
+  // NBA：官方资讯页首屏带图 + NBA 赛程比分条，上拉用 fid=502（篮球资讯）捞官方历史
   def('nba', 'NBA', ChannelKind.NBA, 502, 'nba', 'nba', '56098302', '流言板'),
+  // 国际足球：官方足球资讯源 + 足球赛程条
   def('intl_football', '国际足球', ChannelKind.TOPIC, 482, 'soccer', 'soccer', '83276249', '流言板'),
+
+  // 英雄联盟：官方电竞资讯流（newsList tagCode=lol，带封面图/视频标识）+ 顶部 LoL 赛程条与赛事入口
+  def('lol', '英雄联盟', ChannelKind.TOPIC, 85, 'lol'),
+  kw('annual_report', '年度报告', '年度报告'),
+  kw('score', '评分', '评分'),
+
   def('cba', '中国篮球', ChannelKind.TOPIC, 173, 'cba', 'cba', '56098302', 'CBA'),
+  zone('comprehensive', '综合体育', 240),
+  zone('valorant', '无畏契约', 803),
+  zone('movie_ent', '影视娱乐', 60),
+
+  zone('love', '恋爱', 6),
+  kw('self_made', '自制', '自制'),
+  zone('csl', '中国足球', 220),
+
+  zone('honor', '王者荣耀', 88),
+  zone('auto', '汽车', 278),
+  zone('pingpong', '乒乓球', 246),
+
+  zone('cs2', 'CS2', 302),
+  zone('anime', '动漫', 64),
+  zone('pubg', '绝地求生', 93),
+
+  zone('game', '游戏', 86),
+  zone('peace_elite', '和平精英', 115),
+  kw('predict', '预测', '预测'),
+
+  kw('game_center', '游戏中心', '游戏'),
+  kw('draft_day', '选秀日', '选秀'),
+  // 主队资讯：官方各主队资讯聚合（流言板资讯流，标题均以 [流言板] 开头，封面齐全）
+  kw('team_news', '主队资讯', '流言板'),
+
+  kw('epl', '英超', '英超'),
+  kw('laliga', '西甲', '西甲'),
+  kw('seriea', '意甲', '意甲'),
+
+  kw('ligue1', '法甲', '法甲'),
+  kw('bundesliga', '德甲', '德甲'),
+  kw('ucl', '欧冠', '欧冠'),
+
+  zone('gear', '装备', 255),
+  kw('debate', '辩论大赛', '辩论大赛'),
+  zone('delta_force', '三角洲行动', 848),
+  zone('overseas', '留洋球员', 764),
+
+  // ---- 以下放入「推荐频道」池供按需添加（不进默认「我的频道」，保持官方默认列表一致）----
   def('schedule', '赛程比分', ChannelKind.SCHEDULE),
-  def('csl', '中国足球', ChannelKind.TOPIC, 220, 'soccer', '', '4168925'),
-  def('intl_fb_news', '国际足球资讯', ChannelKind.TOPIC, 482, 'soccer', '', '83276249'),
+  zone('walkway', '步行街', 1),
   def('bball_news', '篮球资讯', ChannelKind.TOPIC, 502, '', '', '56098302'),
-  def('nba_talk', '湿乎乎的话题', ChannelKind.TOPIC, 177, '', '', '56098302,25948'),
-  def('comprehensive', '综合体育', ChannelKind.TOPIC, 240, '', '', '93956731'),
-  def('tennis', '网球场', ChannelKind.TOPIC, 245, '', '', '93956731'),
-  def('pingpong', '乒乓球', ChannelKind.TOPIC, 246, '', '', '93956731'),
-  def('olympics', '奥运会', ChannelKind.TOPIC, 753, '', '', '93956731'),
-  def('equipment', '运动装备', ChannelKind.TOPIC, 255, '', '', '96772422'),
-  def('movie', '影视区', ChannelKind.TOPIC, 60, '', '', '55150048,18912543'),
-  def('star', '娱乐圈', ChannelKind.TOPIC, 59, '', '', '55150048,18912543'),
-  def('digital', '数码综合讨论', ChannelKind.TOPIC, 294, '', '', '112446935'),
-  def('auto', '汽车区', ChannelKind.TOPIC, 278, '', '', '112474163'),
-  def('f1', 'F1赛车区', ChannelKind.TOPIC, 241, '', '', '93956731'),
-  def('game', '游戏区', ChannelKind.TOPIC, 86, '', '', '14513993'),
-  def('valorant', '无畏契约', ChannelKind.TOPIC, 803, '', '', '94991862,17215809'),
-  def('honor', '王者荣耀', ChannelKind.TOPIC, 88, '', '', '94991862'),
-  // 无官方号覆盖（实测无对应账号）：保留个人帖子流
-  def('pubg', '和平精英', ChannelKind.TOPIC, 115),
-  // 社区属性话题：个人发帖即内容常态，不做官方过滤
-  def('walkway', '步行街主干道', ChannelKind.TOPIC, 1),
-  def('love', '恋爱区', ChannelKind.TOPIC, 6),
-  def('history', '历史区', ChannelKind.TOPIC, 12),
-  def('acg', 'ACG圈', ChannelKind.TOPIC, 64)
+  def('nba_talk', '湿乎乎', ChannelKind.TOPIC, 177, '', '', '56098302,25948'),
+  zone('tennis', '网球', 245),
+  zone('digital', '数码', 294),
+  zone('f1', 'F1', 241),
+  zone('history', '历史', 12)
 ];
 
-const DEFAULT_IDS: string[] = ['hot', 'recommend', 'nba', 'intl_football', 'cba'];
+/**
+ * 旧版持久化「末次停留栏目 id」→ 新目录 id 的映射（用于平滑迁移上次停留频道）。
+ */
+const LEGACY_ACTIVE_MAP: Map<string, string> = new Map<string, string>([
+  ['movie', 'movie_ent'],
+  ['star', 'movie_ent'],
+  ['equipment', 'gear'],
+  ['acg', 'anime'],
+  ['pubg', 'peace_elite'],
+  ['pingpong', 'pingpong'],
+  ['love', 'love'],
+  ['auto', 'auto'],
+  ['comprehensive', 'comprehensive'],
+  ['valorant', 'valorant'],
+  ['honor', 'honor'],
+  ['game', 'game'],
+  ['csl', 'csl'],
+  ['nba', 'nba'],
+  ['intl_football', 'intl_football'],
+  ['cba', 'cba'],
+  ['hot', 'hot'],
+  ['recommend', 'recommend'],
+  ['schedule', 'schedule']
+]);
 
 export class ChannelCatalog {
-  /** 全部可选频道 */
+  /** 全部可选频道（前 36 个官方默认 + 末尾推荐补充池） */
   static all(): ChannelDef[] {
     return ALL_LIST;
   }
 
-  /** 默认频道（对齐官方：热榜/推荐/NBA/国际足球/中国篮球） */
+  /** 默认「我的频道」：官方同序列（36 个，不含 AI工坊） */
   static defaults(): string[] {
-    return DEFAULT_IDS;
+    return OFFICIAL_DEFAULTS.slice();
   }
 
-  /** 按 id 查找（找不到时回退到第一个） */
+  /** 按 id 查找（找不到时回退到热榜） */
   static find(id: string): ChannelDef {
     for (const c of ALL_LIST) {
       if (c.id === id) {
@@ -134,28 +196,37 @@ export class ChannelCatalog {
     return ALL_LIST[0];
   }
 
-  /** 过滤未知 id */
+  /** 判断 id 是否在频道目录中 */
+  static has(id: string): boolean {
+    for (const c of ALL_LIST) {
+      if (c.id === id) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 旧版末次栏目 id 迁移为新 id（无效则回落推荐） */
+  static migrateActiveId(oldId: string): string {
+    if (ChannelCatalog.has(oldId)) {
+      // 旧版 pubg 是「和平精英」，新版 pubg 是「绝地求生」，优先走映射表避免串频道
+      if (oldId !== 'pubg') {
+        return oldId;
+      }
+    }
+    const mapped: string | undefined = LEGACY_ACTIVE_MAP.get(oldId);
+    if (mapped !== undefined && ChannelCatalog.has(mapped)) {
+      return mapped;
+    }
+    return 'recommend';
+  }
+
+  /** 过滤未知 id 与重复 id */
   static sanitize(ids: string[]): string[] {
     const result: string[] = [];
     for (const id of ids) {
-      let exists = false;
-      for (const c of ALL_LIST) {
-        if (c.id === id) {
-          exists = true;
-          break;
-        }
-      }
-      if (exists) {
-        let dup = false;
-        for (const r of result) {
-          if (r === id) {
-            dup = true;
-            break;
-          }
-        }
-        if (!dup) {
-          result.push(id);
-        }
+      if (ChannelCatalog.has(id) && result.indexOf(id) < 0) {
+        result.push(id);
       }
     }
     return result;

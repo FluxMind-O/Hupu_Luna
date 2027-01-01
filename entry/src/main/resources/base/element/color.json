@@ -33,8 +33,40 @@
       "value": "#F3F4F6"
     },
     {
+      "name": "seg_track_bg",
+      "value": "#F3F5FC"
+    },
+    {
+      "name": "seg_active_bg",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "hot_high",
+      "value": "#FF782D"
+    },
+    {
+      "name": "hot_mid",
+      "value": "#FFD600"
+    },
+    {
+      "name": "hot_low",
+      "value": "#46B6F5"
+    },
+    {
+      "name": "hot_text",
+      "value": "#24262B"
+    },
+    {
       "name": "score_blue",
       "value": "#2E9BE6"
+    },
+    {
+      "name": "score_card_bg",
+      "value": "#EEF5FC"
+    },
+    {
+      "name": "score_bar_track",
+      "value": "#DCEAF7"
     },
     {
       "name": "score_green",
@@ -51,6 +83,38 @@
     {
       "name": "brand_primary_pressed",
       "value": "#C22B22"
+    },
+    {
+      "name": "glass_bg",
+      "value": "#80FFFFFF"
+    },
+    {
+      "name": "glass_border",
+      "value": "#40FFFFFF"
+    },
+    {
+      "name": "glass_rim_top",
+      "value": "#E6FFFFFF"
+    },
+    {
+      "name": "glass_rim_mid",
+      "value": "#B3FFFFFF"
+    },
+    {
+      "name": "glass_rim_bottom",
+      "value": "#CCFFFFFF"
+    },
+    {
+      "name": "glass_fg",
+      "value": "#E618191C"
+    },
+    {
+      "name": "glass_placeholder",
+      "value": "#8018191C"
+    },
+    {
+      "name": "glass_shadow",
+      "value": "#1A000000"
     }
   ]
 }
